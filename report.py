@@ -55,8 +55,9 @@ details ul { margin:0; padding-left:18px; }
 .bar { display:grid; grid-template-columns:180px minmax(0,1fr) 48px; gap:12px; align-items:center; margin:6px 0; max-width:640px; }
 .bar i { display:block; height:10px; background:var(--gold); min-width:2px; }
 .bar b { font-weight:400; text-align:right; }
-.formats { width:auto; }
-.formats td { padding:6px 24px 6px 0; border:0; background:var(--bg); }
+.company details { margin-top:14px; }
+.company summary { font-size:15px; padding:4px 0; }
+.company details dl { margin-top:10px; }
 #none { padding:40px; text-align:center; color:var(--dim); background:var(--panel); }
 @media (max-width:900px) {
   thead { display:none; }
@@ -179,12 +180,18 @@ def company_panel(c):
         return ""
     facts = {"Category": c["category"], "Website": c["website"], "Location": c["location"],
              "Employees": c["employees"], "Revenue": c["revenue"], **c["info"]}
-    lines = [f"<dt>{escape(k)}</dt><dd>{escape(v)}</dd>" for k, v in facts.items() if v]
+    shown = ("Category", "Website", "Location", "Employees", "Revenue")
+
+    def line(k):
+        return f"<dt>{escape(k)}</dt><dd>{escape(facts[k])}</dd>" if facts[k] else ""
+
+    top = "".join(line(k) for k in shown)
+    lines = [line(k) for k in facts if k not in shown]
     links = link(c["profile_url"], "RocketReach") + " "
     links += " ".join(link(u, site_name(u)) for u in c["social_links"])
     if links.strip():
         lines.append(f"<dt>Links</dt><dd>{links}</dd>")
-    out = f'<section class="company"><dl>{"".join(lines)}</dl>'
+    out = f'<dl>{"".join(lines)}</dl>' if any(lines) else ""
     if c["departments"]:
         out += "<h2>Departments</h2>"
         for d in c["departments"]:
@@ -192,12 +199,9 @@ def company_panel(c):
             out += (f'<div class="bar"><span>{escape(d["name"])}</span>'
                     f'<span><i style="width:{min(int(number), 100)}%"></i></span>'
                     f'<b>{escape(d["share"])}</b></div>')
-    if c["email_formats"]:
-        out += '<h2>Email formats</h2><table class="formats"><tbody>'
-        out += "".join(f'<tr><td>{escape(f["format"])}</td><td class="dim">{escape(f["example"])}</td>'
-                       f'<td>{escape(f["share"])}</td></tr>' for f in c["email_formats"])
-        out += "</tbody></table>"
-    return out + '</section><h2 class="people">Employees</h2>'
+    more = f"<details><summary>More company details</summary>{out}</details>" if out else ""
+    return (f'<section class="company"><dl>{top}</dl>{more}</section>'
+            '<h2 class="people">Employees</h2>')
 
 
 def table_row(number, r):

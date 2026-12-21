@@ -124,7 +124,7 @@ card => {
   for (const li of card.querySelectorAll('.company-result-expandable__info-item')) {
     const label = clean(li.querySelector('strong')?.textContent);
     const value = clean(li.querySelector(':scope > div:last-child')?.textContent)
-      .replace(/\s*\((view full list|view more|view less|show more|show less)\)/gi, '');
+      .replace(/\s*\((view full list|view more|view less|show more|show less|show fewer)\)/gi, '');
     if (label && value) info[label] = value;
   }
   const landing = card.querySelector('a[data-testid="rr-company-landing-link"]');
@@ -142,12 +142,6 @@ card => {
         name: clean(e.querySelector('.rr-dept-drilldown-pie-chart-content-legend-text')?.textContent),
         share: clean(e.querySelector('.rr-dept-drilldown-pie-chart-content-legend-pct')?.textContent),
       })).filter(d => d.name),
-    email_formats: [...card.querySelectorAll('[data-testid="company-email-formats"] tbody tr')]
-      .map(tr => ({
-        format: clean(tr.cells[0]?.textContent),
-        example: clean(tr.cells[1]?.textContent),
-        share: clean(tr.cells[tr.cells.length - 1]?.textContent),
-      })).filter(f => f.format),
     profile_url: landing ? landing.href : '',
     social_links: [...new Set([...card.querySelectorAll(
         'a[data-testid="social-button"], [data-testid="social-button"] a')]
@@ -240,9 +234,6 @@ def print_company(c):
     if c["departments"]:
         shares = ", ".join(f"{d['name']} {d['share']}".strip() for d in c["departments"])
         print(f"  {paint('Departments'.ljust(13), 'dim')} {shares}")
-    for f in c["email_formats"][:3]:
-        print(f"  {paint('Email format'.ljust(13), 'dim')} {f['format']}  "
-              f"{paint(f['example'] + '  ' + f['share'], 'dim')}")
     sys.stdout.flush()
 
 
@@ -511,8 +502,6 @@ def save(rows, stem, company=None):
                                         "employees", "revenue")}
         flat.update({f"info: {k}": v for k, v in company["info"].items()})
         flat["departments"] = [f"{d['name']} {d['share']}" for d in company["departments"]]
-        flat["email_formats"] = [f"{f['format']} {f['share']}"
-                                 for f in company["email_formats"]]
         flat["profile_url"] = company["profile_url"]
         flat["social_links"] = company["social_links"]
         write_csv(OUTPUT_DIR / f"{stem}_company.csv", list(flat), [flat])
@@ -747,11 +736,7 @@ def read_company(card):
         more.dispatch_event("click")  # full technology list
     # The right-hand side loads separately, and small companies have none.
     wait_inside(card, ".rr-dept-drilldown-pie-chart-content-legend-item", 8)
-    company = card.evaluate(COMPANY_JS)
-    if click_text(card, "Email Format"):
-        wait_inside(card, '[data-testid="company-email-formats"] tbody tr', 8)
-        company["email_formats"] = card.evaluate(COMPANY_JS)["email_formats"]
-    return company
+    return card.evaluate(COMPANY_JS)
 
 
 def employees_search(page, card, company):
