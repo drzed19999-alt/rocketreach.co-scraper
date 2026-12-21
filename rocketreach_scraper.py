@@ -1,5 +1,5 @@
 """
-RocketReach DOM scraper: search word in, CSV + JSON out.
+RocketReach DOM scraper: search word in, HTML report + CSV + JSON out.
 
     python rocketreach_scraper.py --login            # once: sign in by hand
     python rocketreach_scraper.py "plumber"          # first 3 pages
@@ -16,7 +16,6 @@ import json
 import os
 import random
 import re
-import shutil
 import sys
 import time
 from pathlib import Path
@@ -25,6 +24,8 @@ from urllib.parse import urlencode, urlparse
 from playwright.sync_api import Error as PlaywrightError
 from playwright.sync_api import TimeoutError as PlaywrightTimeout
 from playwright.sync_api import sync_playwright
+
+from report import build_report
 
 BASE = "https://rocketreach.co"
 HERE = Path(__file__).resolve().parent
@@ -39,48 +40,47 @@ FIELDS = [
     "profile_url", "social_links", "keyword", "page",
 ]
 
-# Runs in the page. Selectors come from RocketReach's ProfileResult component.
+# Runs once per result card. Selectors come from RocketReach's ProfileResult component.
 EXTRACT_JS = r"""
-() => {
+card => {
   const clean = s => (s || '').replace(/\s+/g, ' ').trim();
   const text = (root, sel) => clean(root.querySelector(sel)?.textContent);
   const uniq = a => [...new Set(a.filter(Boolean))];
 
-  return [...document.querySelectorAll('[data-profile-card-id]')].map(card => {
-    const nameEl = card.querySelector('#profile-name');
-    const box = nameEl?.parentElement;
+  const nameEl = card.querySelector('#profile-name');
+  // The name sits in its own tooltip wrapper, so go up to the text column.
+  const box = nameEl?.closest('.flex-col.overflow-hidden') || card;
 
-    // Current title is a <p>; a past title is a <div> with a "(Past)" label.
-    const titleEl = box && [...box.querySelectorAll('p.line-clamp-2')]
-      .find(p => p !== nameEl);
-    const pastEl = box?.querySelector('div > span.line-clamp-2');
+  // Current title is a <p>; a past title is a <div> with a "(Past)" label.
+  const titleEl = [...box.querySelectorAll('p.line-clamp-2')]
+    .find(p => p !== nameEl);
+  const pastEl = box.querySelector('div > span.line-clamp-2');
 
-    // Each value is rendered twice (mobile + desktop), hence uniq().
-    const values = uniq([...card.querySelectorAll('[data-testid^="email-phone-text"]')]
-      .map(e => clean(e.textContent)));
-    const teaser = sel => uniq([...card.querySelectorAll(sel)]
-      .map(e => clean(e.textContent)));
+  // Each value is rendered twice (mobile + desktop), hence uniq().
+  const values = uniq([...card.querySelectorAll('[data-testid^="email-phone-text"]')]
+    .map(e => clean(e.textContent)));
+  const teaser = sel => uniq([...card.querySelectorAll(sel)]
+    .map(e => clean(e.textContent)));
 
-    const landing = card.querySelector('a[data-testid="rr-profile-landing-link"]');
-    const social = [...card.querySelectorAll(
-        'a[data-testid="social-button"], [data-testid="social-button"] a')]
-      .map(a => a.href).filter(h => /^https?:/.test(h));
+  const landing = card.querySelector('a[data-testid="rr-profile-landing-link"]');
+  const social = [...card.querySelectorAll(
+      'a[data-testid="social-button"], [data-testid="social-button"] a')]
+    .map(a => a.href).filter(h => /^https?:/.test(h));
 
-    return {
-      id: card.getAttribute('data-profile-card-id'),
-      name: clean(nameEl?.textContent),
-      title: clean(titleEl?.textContent),
-      past_title: clean(pastEl?.textContent),
-      company: text(card, 'span.text-base.font-heavy-552'),
-      location: text(card, 'div.medium-420.text-sm > span'),
-      emails: values.filter(v => v.includes('@')),
-      phones: values.filter(v => !v.includes('@') && /\d{3}/.test(v)),
-      email_teaser: teaser('.teaser-emails'),
-      phone_teaser: teaser('.teaser-phones'),
-      profile_url: landing ? landing.href : '',
-      social_links: uniq(social),
-    };
-  }).filter(r => r.name);
+  return {
+    id: card.getAttribute('data-profile-card-id'),
+    name: clean(nameEl?.textContent),
+    title: clean(titleEl?.textContent),
+    past_title: clean(pastEl?.textContent),
+    company: text(card, 'span.text-base.font-heavy-552'),
+    location: text(card, 'div.medium-420.text-sm > span'),
+    emails: values.filter(v => v.includes('@')),
+    phones: values.filter(v => !v.includes('@') && /\d{3}/.test(v)),
+    email_teaser: teaser('.teaser-emails'),
+    phone_teaser: teaser('.teaser-phones'),
+    profile_url: landing ? landing.href : '',
+    social_links: uniq(social),
+  };
 }
 """
 
@@ -135,24 +135,17 @@ def fail(message):
     sys.exit(paint(f"\n  ERROR: {message}", "red", sys.stderr))
 
 
-def print_table(rows, first_number):
-    """One line per contact, cut to fit the window."""
-    room = max(shutil.get_terminal_size((110, 30)).columns, 70) - 19
-    widths = [room * 28 // 100, room * 38 // 100, room * 34 // 100]
-
-    def cells(values):
-        return "  ".join(
-            (v if len(v) <= w else v[:w - 3] + "...").ljust(w)
-            for v, w in zip(values, widths))
-
-    print(paint(f"  {'#':>4}  {cells(['Name', 'Title', 'Company'])}  Info", "dim"))
-    for number, r in enumerate(rows, first_number):
-        found = [k for k, v in (("@", r["emails"]), ("tel", r["phones"])) if v]
-        info = paint("+".join(found), "green") if found else paint("-", "dim")
-        title = r["title"] or (r["past_title"] and f"{r['past_title']} (past)")
-        print(f"  {paint(f'{number:>4}', 'gold')}  "
-              f"{cells([r['name'], title, r['company']])}  {info}")
-    print()
+def print_contact(number, r):
+    title = r["title"] or (r["past_title"] and f"{r['past_title']} (past)")
+    print(f"  {paint(f'{number:>4}', 'gold')}  {paint(r['name'], 'white')}"
+          + (f"  {title}" if title else ""))
+    place = " · ".join(v for v in (r["company"], r["location"]) if v)
+    if place:
+        print(f"        {paint(place, 'dim')}")
+    found = r["emails"] + r["phones"]
+    if found:
+        print(f"        {paint('  '.join(found), 'green')}")
+    sys.stdout.flush()
 
 
 def ask(prompt):
@@ -405,7 +398,7 @@ def save(rows, stem):
         writer.writeheader()
         for row in rows:
             writer.writerow({k: csv_cell(row[k]) for k in FIELDS})
-    return csv_path
+    (OUTPUT_DIR / f"{stem}.html").write_text(build_report(rows), encoding="utf-8")
 
 
 def csv_cell(value):
@@ -449,20 +442,22 @@ def scrape(ctx, keyword, pages, page_size, delay, stem):
 
         remember(signed_in=True)
         page.wait_for_timeout(1500)  # let contact details finish rendering
-        fresh = [r for r in page.evaluate(EXTRACT_JS) if r["id"] not in seen]
-        if not fresh:
-            print(paint(f"  Page {page_no}: nothing new, stopping (end of results "
-                        "or your plan's page limit).", "yellow"))
-            break
-
-        for row in fresh:
+        print(paint(f"\n  Page {page_no} of {pages}", "gold"))
+        before = len(rows)
+        for card in page.query_selector_all("[data-profile-card-id]"):
+            row = card.evaluate(EXTRACT_JS)
+            if not row["name"] or row["id"] in seen:
+                continue
             seen.add(row["id"])
             row.update(keyword=keyword, page=page_no)
             rows.append(row)
+            print_contact(len(rows), row)
+        if len(rows) == before:
+            print(paint("  Nothing new, stopping (end of results or your plan's "
+                        "page limit).", "yellow"))
+            break
         save(rows, stem)
-        print(paint(f"  Page {page_no} of {pages}: {len(fresh)} contacts "
-                    f"(total {len(rows)})", "gold"))
-        print_table(fresh, len(rows) - len(fresh) + 1)
+        print(paint(f"  {len(rows) - before} contacts saved (total {len(rows)})", "dim"))
 
         if page_no < pages:
             time.sleep(delay + random.uniform(0, delay / 2))
@@ -519,7 +514,7 @@ def draw_menu():
     section("SIGN IN")
     item("1", "RocketReach account", "opens a browser window")
     section("SCRAPE")
-    item("2", "Search", "by word, saves CSV + JSON")
+    item("2", "Search", "by word, saves HTML report + CSV + JSON")
     section("DATA & SETTINGS")
     item("3", "Open results folder")
     item("4", "Proxy", "set / check / direct / clear")
@@ -593,7 +588,7 @@ def main(argv=None):
         if answer.isdigit() and int(answer) > 0:
             args.pages = int(answer)
 
-    error = None
+    error, report = None, None
     with sync_playwright() as pw:
         ctx = open_browser(pw, args.channel)
         try:
@@ -607,13 +602,17 @@ def main(argv=None):
                 if rows:
                     remember(last_keyword=keyword, last_count=len(rows),
                              last_time=time.strftime("%d %b %H:%M"))
-                    print(paint(f"\n  Saved {len(rows)} contacts to "
-                                f"{OUTPUT_DIR / (stem + '.csv')}", "green"))
+                    report = OUTPUT_DIR / f"{stem}.html"
+                    print(paint(f"\n  Saved {len(rows)} contacts to {report}", "green"))
+                    print(paint("  The CSV (Excel) and JSON files are next to it.", "dim"))
                 elif not error:
                     print(paint("  No contacts found.", "yellow"))
         finally:
             ctx.close()
 
+    if report and sys.stdin.isatty():
+        if not ask("\nOpen the report now? [Y/n]: ").strip().lower().startswith("n"):
+            os.startfile(report)
     if error:
         fail(error)
 

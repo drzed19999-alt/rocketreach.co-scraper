@@ -1,6 +1,6 @@
 # RocketReach scraper
 
-Reads RocketReach search results for a search word and saves them to CSV and JSON.
+Reads RocketReach search results for a search word and saves them as an HTML report, CSV (Excel) and JSON.
 
 ## Install (Windows)
 
