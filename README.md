@@ -1,6 +1,6 @@
 # RocketReach scraper
 
-Finds a company on RocketReach, saves its details, then opens each of its employees.
+Finds a company on RocketReach, saves its details, then lists its employees.
 It can also search people by word. Results are saved as an HTML report, CSV (Excel) and JSON.
 
 ## Install (Windows)
@@ -31,5 +31,7 @@ It is saved in `proxy.txt` on that machine only; git ignores it. Installs do not
 ## Notes
 
 - Never shares or uploads `browser_profile/` (your login) or `output/` (results); git ignores both.
-- Never clicks "Get Contact Info", so it spends no lookup credits.
+- Unlocks contacts ("Get Contact Info") only for the number you ask for. Each one uses your
+  RocketReach allowance, and it stops when RocketReach greys the button out.
+- `--open-cards` also saves work history, education and skills.
 - RocketReach's terms prohibit scraping without their written consent. Use at your own risk.

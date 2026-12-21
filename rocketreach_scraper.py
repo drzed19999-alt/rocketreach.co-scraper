@@ -6,9 +6,9 @@ RocketReach DOM scraper: search word in, HTML report + CSV + JSON out.
     python rocketreach_scraper.py "plumber"          # people, first 3 pages
     python rocketreach_scraper.py "plumber" --pages 10 --delay 8
 
-It reads only what the results page shows your account. It opens cards with
-"View More" but never clicks "Get Contact Info", so it never spends lookup credits: full emails/phones appear
-only for contacts you have already looked up; others get the masked teaser.
+Locked contacts show only a partial email or phone. Unlocking one clicks
+"Get Contact Info", which uses your RocketReach allowance, so it happens only for
+the number of contacts you ask for (--unlock N, default none).
 """
 
 import argparse
@@ -63,13 +63,25 @@ card => {
   // Each value is rendered twice (mobile + desktop), hence uniq().
   const values = uniq([...card.querySelectorAll('[data-testid^="email-phone-text"]')]
     .map(e => clean(e.textContent)));
-  const teaser = sel => uniq([...card.querySelectorAll(sel)]
+  // Locked contacts: "@yahoo.com" or "+351 916 912XXXX".
+  const partial = uniq([...card.querySelectorAll(
+      '[data-onboarding-id$="-info-teaser"] span, [data-onboarding-id$="-section-teaser"] span')]
     .map(e => clean(e.textContent)));
 
   const landing = card.querySelector('a[data-testid="rr-profile-landing-link"]');
   const social = [...card.querySelectorAll(
       'a[data-testid="social-button"], [data-testid="social-button"] a')]
-    .map(a => a.href).filter(h => /^https?:/.test(h));
+    .map(a => a.href);
+  // Most link buttons carry no address: they open it from code. Ask each one,
+  // with window.open swapped out so that nothing really opens.
+  const realOpen = window.open;
+  window.open = url => { social.push(String(url)); return null; };
+  try {
+    card.querySelectorAll('button[data-testid="social-button"]')
+      .forEach(b => b.dispatchEvent(new MouseEvent('click', {bubbles: false})));
+  } finally {
+    window.open = realOpen;
+  }
 
   // Only present once the card is open. Each block is marked by its icon.
   const block = icon => {
@@ -86,15 +98,15 @@ card => {
     location: text(card, 'div.medium-420.text-sm > span'),
     emails: values.filter(v => v.includes('@')),
     phones: values.filter(v => !v.includes('@') && /\d{3}/.test(v)),
-    email_teaser: teaser('.teaser-emails'),
-    phone_teaser: teaser('.teaser-phones'),
+    email_teaser: partial.filter(v => /^\S*@\S+\.\S+$/.test(v)),
+    phone_teaser: partial.filter(v => /\d.*XX/.test(v)),
     jobs: block('fa-briefcase'),
     education: block('fa-graduation-cap'),
     skills: uniq(block('fa-book').join(', ').replace(/^Skills - /, '')
       .replace(/\.$/, '').split(', ')),
     credentials: block('fa-medkit'),
     profile_url: landing ? landing.href : '',
-    social_links: uniq(social),
+    social_links: uniq(social.filter(h => /^https?:/.test(h))),
   };
 }
 """
@@ -208,6 +220,9 @@ def print_contact(number, r):
     found = r["emails"] + r["phones"]
     if found:
         print(f"        {paint('  '.join(found), 'green')}")
+    elif r["email_teaser"] or r["phone_teaser"]:
+        locked = "  ".join(r["email_teaser"] + r["phone_teaser"])
+        print(f"        {paint('locked: ' + locked, 'dim')}")
     extra = [f"{len(r[k])} {k}" for k in ("jobs", "education", "skills") if r[k]]
     if extra:
         print(f"        {paint('+ ' + ', '.join(extra), 'dim')}")
@@ -563,12 +578,12 @@ def wait_inside(card, selector, seconds):
         return False
 
 
-def read_person(card):
-    """Read a card, open it with View More, and read it again."""
+def read_person(card, open_card=False):
+    """Read a card. open_card also clicks View More for work history and so on."""
     row = card.evaluate(EXTRACT_JS)
     if not row["name"]:
         return None
-    if click_text(card, "View More") and wait_inside(card, "ul.self-stretch", 5):
+    if open_card and click_text(card, "View More") and wait_inside(card, "ul.self-stretch", 5):
         opened = card.evaluate(EXTRACT_JS)
         for key, value in opened.items():
             if key in LIST_FIELDS:  # opening a card hides some contact chips
@@ -578,9 +593,60 @@ def read_person(card):
     return row
 
 
-def collect_people(page, url, pages, page_size, delay, stem, keyword, rows, company=None):
+class Unlocker:
+    """Clicks Get Contact Info, at most `limit` times. Every click may cost a credit."""
+
+    BUTTON = '[data-onboarding-id="get-contact-button"] button'
+    DONE = '[data-onboarding-id^="main-contact-info-lookup-complete"]'
+    BUSY = '[data-onboarding-id^="main-contact-info-lookup-in-progress"]'
+
+    def __init__(self, limit):
+        self.left = limit
+        self.unlocked = 0
+
+    def stop(self, why):
+        self.left = 0
+        print(paint(f"        Unlocking stopped: {why}", "yellow"))
+
+    def unlock(self, page, card):
+        """True if this contact was unlocked now."""
+        button = card.locator(self.BUTTON).locator("visible=true").first
+        if self.left < 1 or not button.count():  # no button: already unlocked
+            return False
+        greyed_out = ("RocketReach greyed out Get Contact Info. You are out of "
+                      "credits,\n        or went too fast: wait before trying again.")
+        if button.is_disabled():
+            self.stop(greyed_out)
+            return False
+        try:
+            button.click(timeout=5000)
+        except PlaywrightTimeout:
+            self.stop("something on the page covers the button.")
+            return False
+        self.left -= 1
+        started = time.time()
+        while time.time() - started < 60:
+            page.wait_for_timeout(500)
+            if card.locator(self.DONE).count():
+                page.wait_for_timeout(500)
+                self.unlocked += 1
+                return True
+            if not card.locator(self.BUSY).count():
+                if button.count() and button.is_disabled():
+                    self.stop(greyed_out)
+                    return False
+                if time.time() - started > 8:
+                    self.stop("RocketReach did not unlock this contact. "
+                              "Check the browser window.")
+                    return False
+        self.stop("RocketReach took over a minute to answer.")
+        return False
+
+
+def collect_people(page, url, pages, page_size, delay, stem, keyword, rows, company=None,
+                   unlock=0, open_cards=False):
     """Add everyone in a people search to rows. Saves after every page."""
-    seen = set()
+    seen, unlocker = set(), Unlocker(unlock)
     for page_no in range(1, pages + 1):
         if not open_results(page, at_page(url, page_no, page_size), stem):
             print(paint(f"  Page {page_no}: no more results.", "dim"))
@@ -592,14 +658,19 @@ def collect_people(page, url, pages, page_size, delay, stem, keyword, rows, comp
         for i in range(cards.count()):
             card = cards.nth(i)
             person_id = card.get_attribute("data-profile-card-id")
-            row = None if person_id in seen else read_person(card)
+            if person_id in seen:
+                continue
+            just_unlocked = unlocker.unlock(page, card)
+            row = read_person(card, open_cards)
             if not row:
                 continue
             seen.add(person_id)
             row.update(keyword=keyword, page=page_no)
             rows.append(row)
             print_contact(len(rows), row)
-            page.wait_for_timeout(random.randint(300, 800))
+            if just_unlocked:
+                save(rows, stem, company)  # it was paid for: never lose it
+                page.wait_for_timeout(random.randint(2000, 4000))
         if len(rows) == before:
             print(paint("  Nothing new, stopping (end of results or your plan's "
                         "page limit).", "yellow"))
@@ -608,6 +679,8 @@ def collect_people(page, url, pages, page_size, delay, stem, keyword, rows, comp
         print(paint(f"  {len(rows) - before} contacts saved (total {len(rows)})", "dim"))
         if page_no < pages:
             page.wait_for_timeout((delay + random.uniform(0, delay / 2)) * 1000)
+    if unlock:
+        print(paint(f"\n  {unlocker.unlocked} contacts unlocked in this run.", "dim"))
 
 
 def pick_company(cards, pick):
@@ -666,7 +739,16 @@ def ask_pages(default):
         fail("Pages must be a number or the word all.")
 
 
-def scrape_company(page, name, pick, pages, page_size, delay, stem, rows):
+def ask_unlock():
+    answer = ask("Unlock how many contacts? Each one uses your RocketReach "
+                 "allowance [0]: ").strip()
+    if answer and not answer.isdigit():
+        fail("Give the number of contacts to unlock, or 0.")
+    return int(answer or 0)
+
+
+def scrape_company(page, name, pick, pages, page_size, delay, stem, rows,
+                   unlock=None, open_cards=False):
     """Save a company, then its employees. pages=None asks once its size is known."""
     if not open_results(page, search_url("company", name, 10), stem):
         return
@@ -677,8 +759,10 @@ def scrape_company(page, name, pick, pages, page_size, delay, stem, rows):
     save(rows, stem, company)
     print(paint("  Company saved.", "green"))
     pages = pages or ask_pages(5)
+    unlock = ask_unlock() if unlock is None else unlock
     url = employees_search(page, card, company)
-    collect_people(page, url, pages, page_size, delay, stem, company["name"], rows, company)
+    collect_people(page, url, pages, page_size, delay, stem, company["name"], rows, company,
+                   unlock, open_cards)
 
 
 def positive_int(value):
@@ -791,6 +875,10 @@ def main(argv=None):
                     help="save a proxy for the browser (kept in proxy.txt)")
     ap.add_argument("--pages", type=page_count, metavar="N|all",
                     help="pages of people (asks if left out)")
+    ap.add_argument("--unlock", type=int, metavar="N",
+                    help="unlock up to N contacts; uses your allowance (asks if left out)")
+    ap.add_argument("--open-cards", action="store_true",
+                    help="also open each person for work history, education and skills")
     ap.add_argument("--page-size", type=positive_int, default=10,
                     help="results per page (default 10)")
     ap.add_argument("--delay", type=float, default=5,
@@ -816,13 +904,15 @@ def main(argv=None):
 
     by_company = args.company is not None
     keyword = ((args.company if by_company else args.keyword) or "").strip()
-    pages = args.pages
+    pages, unlock = args.pages, args.unlock
     if not args.login and not keyword:
         keyword = ask("Company name: " if by_company else "Search word: ").strip()
         if not keyword:
             fail("Nothing to search for.")
         if not by_company and not pages:
             pages = ask_pages(3)
+        if not by_company and unlock is None:
+            unlock = ask_unlock()
 
     error, report, rows = None, None, []
     delay = max(args.delay, 3)
@@ -839,10 +929,11 @@ def main(argv=None):
                 try:
                     if by_company:
                         scrape_company(page, keyword, args.pick, pages, args.page_size,
-                                       delay, stem, rows)
+                                       delay, stem, rows, unlock, args.open_cards)
                     else:
                         collect_people(page, search_url("person", keyword, args.page_size),
-                                       pages or 3, args.page_size, delay, stem, keyword, rows)
+                                       pages or 3, args.page_size, delay, stem, keyword, rows,
+                                       None, unlock or 0, args.open_cards)
                 except ScrapeStop as e:
                     error = str(e)
                 if report.exists():
