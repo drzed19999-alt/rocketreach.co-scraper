@@ -20,7 +20,7 @@ import shutil
 import sys
 import time
 from pathlib import Path
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlparse
 
 from playwright.sync_api import Error as PlaywrightError
 from playwright.sync_api import TimeoutError as PlaywrightTimeout
@@ -194,29 +194,99 @@ def parse_proxy(line):
 
 
 def load_proxy():
+    """A proxy dict, "direct" (no proxy at all), or None (Windows settings)."""
     if not PROXY_FILE.exists():
         return None
     line = PROXY_FILE.read_text(encoding="utf-8-sig").strip()
+    if line.lower() == "direct":
+        return "direct"
     return parse_proxy(line) if line else None
 
 
 def set_proxy():
-    line = ask("Paste USER:PASSWORD:HOST:PORT (or press Enter to remove the proxy): ").strip()
+    print("\n  Paste USER:PASSWORD:HOST:PORT, or type one of these:")
+    for word, meaning in (("check", "test the current connection"),
+                          ("direct", "use no proxy at all"),
+                          ("clear", "use the Windows proxy settings")):
+        print(f"   {paint(word.ljust(7), 'gold')} {paint(meaning, 'dim')}")
+    line = ask("\nProxy (Enter = no change): ").strip()
+    word = line.lower()
     if not line:
-        PROXY_FILE.unlink(missing_ok=True)
-        print("  No proxy saved. The browser will use the Windows settings.")
+        print("  Nothing changed.")
         return
-    server = parse_proxy(line)["server"]
-    PROXY_FILE.write_text(line, encoding="utf-8")
-    print(paint(f"  Saved. The browser will use {server}", "green"))
+    if word == "clear":
+        PROXY_FILE.unlink(missing_ok=True)
+        print(paint("  Cleared. The browser will use the Windows settings.", "green"))
+        return
+    if word == "direct":
+        PROXY_FILE.write_text("direct", encoding="utf-8")
+        print(paint("  Saved. The browser will connect without a proxy.", "green"))
+    elif word != "check":
+        server = parse_proxy(line)["server"]
+        PROXY_FILE.write_text(line, encoding="utf-8")
+        print(paint(f"  Saved. The browser will use {server}", "green"))
+    check_connection()
+
+
+# Signing in needs both: RocketReach's login waits for Google's reCAPTCHA.
+CHECKS = [
+    ("RocketReach", f"{BASE}/login"),
+    ("RocketReach files", "https://static.rocketreach.co/images/logo/logo_on_white.svg"),
+    ("Google reCAPTCHA", "https://www.google.com/recaptcha/api.js"),
+    ("Google files", "https://www.gstatic.com/generate_204"),
+]
+
+
+def check_connection():
+    proxy = load_proxy()
+    if proxy is None:
+        print(paint("  Cannot test the Windows settings from here. Paste a proxy "
+                    "or type direct.", "yellow"))
+        return
+    print(paint("\n  Testing the connection...", "dim"))
+    blocked = []
+    with sync_playwright() as pw:
+        web = pw.request.new_context(proxy=None if proxy == "direct" else proxy)
+        for name, url in CHECKS:
+            started = time.time()
+            try:
+                try:
+                    status = web.get(url, timeout=15_000).status
+                except PlaywrightError as e:
+                    if "ECONNRESET" not in str(e):
+                        raise
+                    # One dropped connection is not a block: try again.
+                    status = web.get(url, timeout=15_000, max_retries=3).status
+                took = time.time() - started
+                # RocketReach may refuse a non-browser request with 403, but
+                # any answer from the site proves that the route works.
+                good = status < 400 or (status == 403 and "RocketReach" in name)
+                result = f"HTTP {status}, {took:.1f}s"
+                color = ("green" if took < 5 else "yellow") if good else "red"
+            except PlaywrightError as e:
+                good, color = False, "red"
+                result = "no answer in 15s" if "imeout" in str(e) else "blocked or refused"
+                if "407" in str(e):
+                    result = "proxy login rejected (407)"
+            if not good:
+                blocked.append(name)
+            print(f"  {paint('●', color)} {name.ljust(18)} {paint(result, color)}")
+        web.dispose()
+    if blocked:
+        print(paint(f"\n  Sign-in will probably hang: {', '.join(blocked)} did not work.\n"
+                    "  Try another proxy, or type direct here.", "yellow"))
+    else:
+        print(paint("\n  Everything sign-in needs is reachable.", "green"))
 
 
 def open_browser(pw, channel):
     PROFILE_DIR.mkdir(exist_ok=True)
+    proxy = load_proxy()
     return pw.chromium.launch_persistent_context(
         str(PROFILE_DIR),
         channel=channel,
-        proxy=load_proxy(),
+        proxy=None if proxy == "direct" else proxy,
+        args=["--no-proxy-server"] if proxy == "direct" else [],
         headless=False,
         viewport={"width": 1440, "height": 900},
     )
@@ -234,10 +304,82 @@ def remember(**changes):
     STATUS_FILE.write_text(json.dumps({**load_status(), **changes}), encoding="utf-8")
 
 
+def enter_pressed():
+    if os.name != "nt":
+        return False
+    import msvcrt
+    pressed = False
+    while msvcrt.kbhit():
+        pressed = msvcrt.getwch() in "\r\n" or pressed
+    return pressed
+
+
+def needed_for_login(url):
+    host = urlparse(url).hostname or ""
+    return host.endswith(("rocketreach.co", "gstatic.com")) or "/recaptcha/" in url
+
+
+def wait_for_login(page, minutes=10):
+    """Wait until the user has signed in, and say what is stuck if it hangs."""
+    if not sys.stdin.isatty():
+        return
+    waiting, reported = {}, set()
+
+    def report(url, problem):
+        host = urlparse(url).hostname
+        if host in reported:
+            return
+        reported.add(host)
+        print(paint(f"  {host}: {problem}", "yellow"))
+        if len(reported) == 1:
+            print(paint("  Your proxy may be slow or blocking it. If sign-in hangs, close "
+                        "the browser,\n  then use Proxy > check in the menu.", "dim"))
+
+    def failed(request):
+        waiting.pop(request, None)
+        # Aborted requests are normal when a page changes.
+        if needed_for_login(request.url) and "ABORTED" not in (request.failure or ""):
+            report(request.url, f"failed ({request.failure})")
+
+    def started(request):
+        if needed_for_login(request.url):
+            waiting[request] = time.time()
+
+    def finished(request):
+        waiting.pop(request, None)
+
+    handlers = {"request": started, "requestfinished": finished, "requestfailed": failed}
+    for event, handler in handlers.items():
+        page.on(event, handler)
+    print(f"\n  {paint('>', 'gold')} Sign in in the browser window. "
+          "It continues by itself (or press Enter).")
+    enter_pressed()  # drop keys typed earlier
+    deadline = time.time() + minutes * 60
+    try:
+        while time.time() < deadline and not enter_pressed():
+            page.wait_for_timeout(500)
+            where = urlparse(page.url)
+            if (where.hostname or "").endswith("rocketreach.co") and not (
+                    where.path.startswith(("/login", "/signup", "/complete"))):
+                try:
+                    if page.evaluate(STATE_JS) not in ("login", "challenge"):
+                        break
+                except PlaywrightError:
+                    if page.is_closed():
+                        raise
+                    # Otherwise the page was just changing: look again.
+            for request, since in list(waiting.items()):
+                if time.time() - since > 20:
+                    report(request.url, "no answer after 20 seconds")
+    finally:
+        for event, handler in handlers.items():
+            page.remove_listener(event, handler)
+
+
 def do_login(ctx):
     page = ctx.pages[0] if ctx.pages else ctx.new_page()
     page.goto(f"{BASE}/login", wait_until="domcontentloaded")
-    ask("\nSign in in the browser window, then press Enter here... ")
+    wait_for_login(page)
     print(paint("  Checking...", "dim"))
     page.goto(search_url("manager", 1, 10), wait_until="domcontentloaded", timeout=60_000)
     state = page_state(page)
@@ -288,8 +430,8 @@ def scrape(ctx, keyword, pages, page_size, delay, stem):
             state = page_state(page)
 
         if state == "login":
-            ask("\nYou are not signed in. Sign in in the browser window, "
-                  "then press Enter here... ")
+            print(paint("  You are not signed in.", "yellow"))
+            wait_for_login(page)
             page.goto(search_url(keyword, page_no, page_size),
                       wait_until="domcontentloaded", timeout=60_000)
             state = page_state(page)
@@ -342,8 +484,10 @@ def draw_menu():
     status = load_status()
     try:
         proxy = load_proxy()
-        proxy_text = (paint(proxy["server"].split("://")[1], "cyan") if proxy
-                      else paint("none (Windows settings)", "dim"))
+        if isinstance(proxy, dict):
+            proxy_text = paint(proxy["server"].split("://")[1], "cyan")
+        else:
+            proxy_text = paint("none (direct)" if proxy else "none (Windows settings)", "dim")
     except ValueError:
         proxy_text = paint("invalid, set it again", "red")
     dot = "●"
@@ -378,7 +522,7 @@ def draw_menu():
     item("2", "Search", "by word, saves CSV + JSON")
     section("DATA & SETTINGS")
     item("3", "Open results folder")
-    item("4", "Proxy", "set / clear")
+    item("4", "Proxy", "set / check / direct / clear")
     item("5", "Update", "latest version from GitHub")
     print()
     item("0", "Exit")
@@ -480,7 +624,11 @@ def guarded(argv=None):
         main(argv)
     except ValueError as e:
         fail(e)
+    except PlaywrightTimeout:
+        fail("RocketReach took too long to answer. Use Proxy > check in the menu.")
     except PlaywrightError as e:
+        if "has been closed" in str(e):
+            fail("The browser window was closed.")
         reason = re.search(r"net::(ERR_\w+)", str(e))
         if not reason:
             raise
