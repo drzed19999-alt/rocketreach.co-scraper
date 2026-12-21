@@ -1,0 +1,24 @@
+# RocketReach scraper
+
+Reads RocketReach search results for a search word and saves them to CSV and JSON.
+
+## Install (Windows)
+
+Needs [Git](https://git-scm.com/download/win) and [Python 3.9+](https://www.python.org/downloads/).
+
+```
+git clone https://github.com/drzed19999-alt/rocketreach.co-scraper.git
+```
+
+## Use
+
+- **run.bat**: installs what is missing, then shows a menu (search, sign in, results, update).
+- **update.bat**: pulls the latest version. Your login and results are kept.
+
+Command line: `.venv\Scripts\python rocketreach_scraper.py "plumber" --pages 5`
+
+## Notes
+
+- Never shares or uploads `browser_profile/` (your login) or `output/` (results); git ignores both.
+- Never clicks "Get Contact Info", so it spends no lookup credits.
+- RocketReach's terms prohibit scraping without their written consent. Use at your own risk.
