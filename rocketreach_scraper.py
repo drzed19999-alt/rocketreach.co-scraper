@@ -2,11 +2,12 @@
 RocketReach DOM scraper: search word in, HTML report + CSV + JSON out.
 
     python rocketreach_scraper.py --login            # once: sign in by hand
-    python rocketreach_scraper.py "plumber"          # first 3 pages
+    python rocketreach_scraper.py --company "exp realty" --pages all
+    python rocketreach_scraper.py "plumber"          # people, first 3 pages
     python rocketreach_scraper.py "plumber" --pages 10 --delay 8
 
-It reads only what the results page shows your account. It never clicks
-"Get Contact Info", so it never spends lookup credits: full emails/phones appear
+It reads only what the results page shows your account. It opens cards with
+"View More" but never clicks "Get Contact Info", so it never spends lookup credits: full emails/phones appear
 only for contacts you have already looked up; others get the masked teaser.
 """
 
@@ -19,7 +20,7 @@ import re
 import sys
 import time
 from pathlib import Path
-from urllib.parse import urlencode, urlparse
+from urllib.parse import parse_qsl, urlencode, urlparse
 
 from playwright.sync_api import Error as PlaywrightError
 from playwright.sync_api import TimeoutError as PlaywrightTimeout
@@ -37,8 +38,11 @@ PROXY_FILE = HERE / "proxy.txt"  # holds a password: keep private
 FIELDS = [
     "id", "name", "title", "past_title", "company", "location",
     "emails", "phones", "email_teaser", "phone_teaser",
+    "jobs", "education", "skills", "credentials",
     "profile_url", "social_links", "keyword", "page",
 ]
+LIST_FIELDS = ["emails", "phones", "email_teaser", "phone_teaser", "jobs",
+               "education", "skills", "credentials", "social_links"]
 
 # Runs once per result card. Selectors come from RocketReach's ProfileResult component.
 EXTRACT_JS = r"""
@@ -67,6 +71,12 @@ card => {
       'a[data-testid="social-button"], [data-testid="social-button"] a')]
     .map(a => a.href).filter(h => /^https?:/.test(h));
 
+  // Only present once the card is open. Each block is marked by its icon.
+  const block = icon => {
+    const li = card.querySelector('li i.' + icon)?.closest('li');
+    return li ? uniq([...li.querySelectorAll('ol li')].map(e => clean(e.textContent))) : [];
+  };
+
   return {
     id: card.getAttribute('data-profile-card-id'),
     name: clean(nameEl?.textContent),
@@ -78,8 +88,59 @@ card => {
     phones: values.filter(v => !v.includes('@') && /\d{3}/.test(v)),
     email_teaser: teaser('.teaser-emails'),
     phone_teaser: teaser('.teaser-phones'),
+    jobs: block('fa-briefcase'),
+    education: block('fa-graduation-cap'),
+    skills: uniq(block('fa-book').join(', ').replace(/^Skills - /, '')
+      .replace(/\.$/, '').split(', ')),
+    credentials: block('fa-medkit'),
     profile_url: landing ? landing.href : '',
     social_links: uniq(social),
+  };
+}
+"""
+
+COMPANY_CARD = '[data-test-id="company_card_container"]'
+
+# Runs on one company card, closed or open (RocketReach's CompanyResult).
+COMPANY_JS = r"""
+card => {
+  const clean = s => (s || '').replace(/\s+/g, ' ').trim();
+  const text = sel => clean(card.querySelector(sel)?.textContent);
+  const part = name => `[data-test-id="company_card_${name}"]`;
+
+  const info = {};
+  for (const li of card.querySelectorAll('.company-result-expandable__info-item')) {
+    const label = clean(li.querySelector('strong')?.textContent);
+    const value = clean(li.querySelector(':scope > div:last-child')?.textContent)
+      .replace(/\s*\((view full list|view more|view less|show more|show less)\)/gi, '');
+    if (label && value) info[label] = value;
+  }
+  const landing = card.querySelector('a[data-testid="rr-company-landing-link"]');
+  const employees = card.querySelector('a[title^="Search for"][href*="/person"]');
+  return {
+    name: text(part('main_info') + ' p.font-heavy'),
+    category: text(part('main_info') + ' p.font-normal-420'),
+    website: text(part('website') + ' a'),
+    location: text(part('location')),
+    employees: text(part('num_employees')),
+    revenue: text(part('revenue')),
+    info,
+    departments: [...card.querySelectorAll('.rr-dept-drilldown-pie-chart-content-legend-item')]
+      .map(e => ({
+        name: clean(e.querySelector('.rr-dept-drilldown-pie-chart-content-legend-text')?.textContent),
+        share: clean(e.querySelector('.rr-dept-drilldown-pie-chart-content-legend-pct')?.textContent),
+      })).filter(d => d.name),
+    email_formats: [...card.querySelectorAll('[data-testid="company-email-formats"] tbody tr')]
+      .map(tr => ({
+        format: clean(tr.cells[0]?.textContent),
+        example: clean(tr.cells[1]?.textContent),
+        share: clean(tr.cells[tr.cells.length - 1]?.textContent),
+      })).filter(f => f.format),
+    profile_url: landing ? landing.href : '',
+    social_links: [...new Set([...card.querySelectorAll(
+        'a[data-testid="social-button"], [data-testid="social-button"] a')]
+      .map(a => a.href).filter(h => /^https?:/.test(h)))],
+    employees_url: employees ? employees.href : '',
   };
 }
 """
@@ -91,7 +152,9 @@ STATE_JS = r"""
   if (/just a moment|verify you are human|unusual traffic/i.test(document.title + ' ' + body)
       || document.querySelector('iframe[src*="challenges.cloudflare.com"]'))
     return 'challenge';
-  if (document.querySelector('[data-profile-card-id] #profile-name')) return 'results';
+  if (document.querySelector(
+      '[data-profile-card-id] #profile-name, [data-test-id="company_card_container"]'))
+    return 'results';
   if (location.pathname.startsWith('/login')
       || /create your account/i.test(body)) return 'login';
   if (/no results found\. try clearing/i.test(body)) return 'empty';
@@ -145,6 +208,26 @@ def print_contact(number, r):
     found = r["emails"] + r["phones"]
     if found:
         print(f"        {paint('  '.join(found), 'green')}")
+    extra = [f"{len(r[k])} {k}" for k in ("jobs", "education", "skills") if r[k]]
+    if extra:
+        print(f"        {paint('+ ' + ', '.join(extra), 'dim')}")
+    sys.stdout.flush()
+
+
+def print_company(c):
+    print(f"\n  {paint(c['name'], 'gold')}  {paint(c['category'], 'dim')}")
+    basics = {"Website": c["website"], "Location": c["location"],
+              "Employees": c["employees"], "Revenue": c["revenue"]}
+    for label, value in {**basics, **c["info"]}.items():
+        if value:
+            short = value if len(value) <= 90 else value[:87] + "..."
+            print(f"  {paint(label.ljust(13), 'dim')} {short}")
+    if c["departments"]:
+        shares = ", ".join(f"{d['name']} {d['share']}".strip() for d in c["departments"])
+        print(f"  {paint('Departments'.ljust(13), 'dim')} {shares}")
+    for f in c["email_formats"][:3]:
+        print(f"  {paint('Email format'.ljust(13), 'dim')} {f['format']}  "
+              f"{paint(f['example'] + '  ' + f['share'], 'dim')}")
     sys.stdout.flush()
 
 
@@ -158,11 +241,18 @@ def ask(prompt):
         return ""
 
 
-def search_url(keyword, page_no, page_size):
+def search_url(kind, keyword, page_size):
+    return f"{BASE}/{kind}?" + urlencode(
+        {"start": 1, "pageSize": page_size, "keyword": keyword})
+
+
+def at_page(url, page_no, page_size):
+    """The same search, moved to another page."""
+    parts = urlparse(url)
     # `start` is a 1-based record offset, not a page number.
-    start = (page_no - 1) * page_size + 1
-    query = {"start": start, "pageSize": page_size, "keyword": keyword}
-    return f"{BASE}/person?{urlencode(query)}"
+    query = [("start", (page_no - 1) * page_size + 1), ("pageSize", page_size)]
+    query += [(k, v) for k, v in parse_qsl(parts.query) if k not in ("start", "pageSize")]
+    return parts._replace(query=urlencode(query)).geturl()
 
 
 def page_state(page, timeout=45):
@@ -386,19 +476,33 @@ def do_login(ctx):
         print(paint(f"  Could not confirm the sign-in ({state}). Try a search.", "yellow"))
 
 
-def save(rows, stem):
-    OUTPUT_DIR.mkdir(exist_ok=True)
-    json_path = OUTPUT_DIR / f"{stem}.json"
-    csv_path = OUTPUT_DIR / f"{stem}.csv"
-    json_path.write_text(
-        json.dumps(rows, indent=2, ensure_ascii=False), encoding="utf-8")
+def write_csv(path, fields, rows):
     # utf-8-sig so Excel shows accented names correctly.
-    with csv_path.open("w", newline="", encoding="utf-8-sig") as f:
-        writer = csv.DictWriter(f, fieldnames=FIELDS)
+    with path.open("w", newline="", encoding="utf-8-sig") as f:
+        writer = csv.DictWriter(f, fieldnames=fields)
         writer.writeheader()
         for row in rows:
-            writer.writerow({k: csv_cell(row[k]) for k in FIELDS})
-    (OUTPUT_DIR / f"{stem}.html").write_text(build_report(rows), encoding="utf-8")
+            writer.writerow({k: csv_cell(row.get(k, "")) for k in fields})
+
+
+def save(rows, stem, company=None):
+    OUTPUT_DIR.mkdir(exist_ok=True)
+    data = {"company": company, "employees": rows} if company else rows
+    (OUTPUT_DIR / f"{stem}.json").write_text(
+        json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
+    write_csv(OUTPUT_DIR / f"{stem}.csv", FIELDS, rows)
+    if company:
+        flat = {k: company[k] for k in ("name", "category", "website", "location",
+                                        "employees", "revenue")}
+        flat.update({f"info: {k}": v for k, v in company["info"].items()})
+        flat["departments"] = [f"{d['name']} {d['share']}" for d in company["departments"]]
+        flat["email_formats"] = [f"{f['format']} {f['share']}"
+                                 for f in company["email_formats"]]
+        flat["profile_url"] = company["profile_url"]
+        flat["social_links"] = company["social_links"]
+        write_csv(OUTPUT_DIR / f"{stem}_company.csv", list(flat), [flat])
+    (OUTPUT_DIR / f"{stem}.html").write_text(
+        build_report(rows, company), encoding="utf-8")
 
 
 def csv_cell(value):
@@ -407,62 +511,174 @@ def csv_cell(value):
     return "'" + text if text[:1] in ("=", "+", "-", "@") else text
 
 
-def scrape(ctx, keyword, pages, page_size, delay, stem):
-    """Returns (rows, error message or None). Saves after every page."""
-    page = ctx.pages[0] if ctx.pages else ctx.new_page()
-    rows, seen = [], set()
+class ScrapeStop(Exception):
+    """Stops a search with a message for the user. Saved pages are kept."""
 
-    for page_no in range(1, pages + 1):
-        page.goto(search_url(keyword, page_no, page_size),
-                  wait_until="domcontentloaded", timeout=60_000)
+
+def open_results(page, url, stem):
+    """Load a results page. True if it has results, False if it is empty."""
+    def load():
+        page.goto(url, wait_until="domcontentloaded", timeout=60_000)
+        return page_state(page)
+
+    state = load()
+    if state == "challenge":
+        ask("\nRocketReach wants a human check. Complete it in the "
+            "browser, then press Enter here... ")
         state = page_state(page)
+    if state == "login":
+        print(paint("  You are not signed in.", "yellow"))
+        wait_for_login(page)
+        state = load()
+    if state == "login":
+        remember(signed_in=False)
+        raise ScrapeStop("Not signed in to RocketReach. Sign in first.")
+    if state not in ("results", "empty"):
+        shot = OUTPUT_DIR / f"{stem}_problem.png"
+        OUTPUT_DIR.mkdir(exist_ok=True)
+        page.screenshot(path=str(shot))
+        raise ScrapeStop(f"The page did not load ({state}). Screenshot: {shot}")
+    remember(signed_in=True)
+    page.wait_for_timeout(1500)  # let the cards finish rendering
+    return state == "results"
 
-        if state == "challenge":
-            ask("\nRocketReach wants a human check. Complete it in the "
-                  "browser, then press Enter here... ")
-            state = page_state(page)
 
-        if state == "login":
-            print(paint("  You are not signed in.", "yellow"))
-            wait_for_login(page)
-            page.goto(search_url(keyword, page_no, page_size),
-                      wait_until="domcontentloaded", timeout=60_000)
-            state = page_state(page)
-        if state == "login":
-            remember(signed_in=False)
-            return rows, "Not signed in to RocketReach. Sign in first."
-        if state == "empty":
+def click_text(card, label):
+    """Click the visible button with exactly this text. False if there is none."""
+    button = card.get_by_text(label, exact=True).locator("visible=true").first
+    if not button.count():
+        return False
+    try:
+        button.click(timeout=3000)
+    except PlaywrightTimeout:
+        button.dispatch_event("click")  # something, like a banner, covers it
+    return True
+
+
+def wait_inside(card, selector, seconds):
+    try:
+        card.locator(selector).first.wait_for(state="attached", timeout=seconds * 1000)
+        return True
+    except PlaywrightTimeout:
+        return False
+
+
+def read_person(card):
+    """Read a card, open it with View More, and read it again."""
+    row = card.evaluate(EXTRACT_JS)
+    if not row["name"]:
+        return None
+    if click_text(card, "View More") and wait_inside(card, "ul.self-stretch", 5):
+        opened = card.evaluate(EXTRACT_JS)
+        for key, value in opened.items():
+            if key in LIST_FIELDS:  # opening a card hides some contact chips
+                row[key] = list(dict.fromkeys(row[key] + value))
+            else:
+                row[key] = row[key] or value
+    return row
+
+
+def collect_people(page, url, pages, page_size, delay, stem, keyword, rows, company=None):
+    """Add everyone in a people search to rows. Saves after every page."""
+    seen = set()
+    for page_no in range(1, pages + 1):
+        if not open_results(page, at_page(url, page_no, page_size), stem):
             print(paint(f"  Page {page_no}: no more results.", "dim"))
             break
-        if state != "results":
-            shot = OUTPUT_DIR / f"{stem}_page{page_no}_problem.png"
-            OUTPUT_DIR.mkdir(exist_ok=True)
-            page.screenshot(path=str(shot))
-            return rows, f"Page {page_no} did not load ({state}). Screenshot: {shot}"
-
-        remember(signed_in=True)
-        page.wait_for_timeout(1500)  # let contact details finish rendering
-        print(paint(f"\n  Page {page_no} of {pages}", "gold"))
+        total = "" if pages >= ALL_PAGES else f" of {pages}"
+        print(paint(f"\n  Page {page_no}{total}", "gold"))
         before = len(rows)
-        for card in page.query_selector_all("[data-profile-card-id]"):
-            row = card.evaluate(EXTRACT_JS)
-            if not row["name"] or row["id"] in seen:
+        cards = page.locator("[data-profile-card-id]")
+        for i in range(cards.count()):
+            card = cards.nth(i)
+            person_id = card.get_attribute("data-profile-card-id")
+            row = None if person_id in seen else read_person(card)
+            if not row:
                 continue
-            seen.add(row["id"])
+            seen.add(person_id)
             row.update(keyword=keyword, page=page_no)
             rows.append(row)
             print_contact(len(rows), row)
+            page.wait_for_timeout(random.randint(300, 800))
         if len(rows) == before:
             print(paint("  Nothing new, stopping (end of results or your plan's "
                         "page limit).", "yellow"))
             break
-        save(rows, stem)
+        save(rows, stem, company)
         print(paint(f"  {len(rows) - before} contacts saved (total {len(rows)})", "dim"))
-
         if page_no < pages:
-            time.sleep(delay + random.uniform(0, delay / 2))
+            page.wait_for_timeout((delay + random.uniform(0, delay / 2)) * 1000)
 
-    return rows, None
+
+def pick_company(cards, pick):
+    found = [cards.nth(i).evaluate(COMPANY_JS) for i in range(cards.count())]
+    print()
+    for number, c in enumerate(found, 1):
+        about = " · ".join(v for v in (c["website"], c["location"], c["employees"]) if v)
+        print(f"  {paint(f'{number:>2}', 'gold')}  {c['name']}  {paint(about, 'dim')}")
+    if not pick:
+        answer = ask("\nWhich company? [1]: ").strip()
+        pick = int(answer) if answer.isdigit() else 1
+    if not 1 <= pick <= len(found):
+        raise ScrapeStop(f"Choose a number from 1 to {len(found)}.")
+    return cards.nth(pick - 1)
+
+
+def read_company(card):
+    """Open a company card and read all of it."""
+    if not click_text(card, "View More") or not wait_inside(
+            card, ".company-result-expandable__info-item", 15):
+        print(paint("  Could not open the company, saving the short version.", "yellow"))
+        return card.evaluate(COMPANY_JS)
+    more = card.locator(".company-result-expandable__info-item button").filter(
+        has_text=re.compile("more", re.I)).first
+    if more.count():
+        more.dispatch_event("click")  # full technology list
+    # The right-hand side loads separately, and small companies have none.
+    wait_inside(card, ".rr-dept-drilldown-pie-chart-content-legend-item", 8)
+    company = card.evaluate(COMPANY_JS)
+    if click_text(card, "Email Format"):
+        wait_inside(card, '[data-testid="company-email-formats"] tbody tr', 8)
+        company["email_formats"] = card.evaluate(COMPANY_JS)["email_formats"]
+    return company
+
+
+def employees_search(page, card, company):
+    """Click Search Employees and return the address of that search."""
+    if click_text(card, "Search Employees"):
+        try:
+            page.wait_for_function(
+                "() => location.pathname.startsWith('/person')", timeout=20_000)
+            page.wait_for_timeout(1500)  # the address is completed a moment later
+            return page.url
+        except PlaywrightTimeout:
+            pass
+    if company["employees_url"]:
+        return company["employees_url"]
+    raise ScrapeStop("Could not open this company's employees.")
+
+
+def ask_pages(default):
+    answer = ask(f"How many pages (10 per page, or all)? [{default}]: ").strip()
+    try:
+        return page_count(answer) if answer else default
+    except (ValueError, argparse.ArgumentTypeError):
+        fail("Pages must be a number or the word all.")
+
+
+def scrape_company(page, name, pick, pages, page_size, delay, stem, rows):
+    """Save a company, then its employees. pages=None asks once its size is known."""
+    if not open_results(page, search_url("company", name, 10), stem):
+        return
+    card = pick_company(page.locator(COMPANY_CARD), pick)
+    print(paint("\n  Opening the company...", "dim"))
+    company = read_company(card)
+    print_company(company)
+    save(rows, stem, company)
+    print(paint("  Company saved.", "green"))
+    pages = pages or ask_pages(5)
+    url = employees_search(page, card, company)
+    collect_people(page, url, pages, page_size, delay, stem, company["name"], rows, company)
 
 
 def positive_int(value):
@@ -470,6 +686,13 @@ def positive_int(value):
     if number < 1:
         raise argparse.ArgumentTypeError("must be 1 or more")
     return number
+
+
+ALL_PAGES = 100_000
+
+
+def page_count(value):
+    return ALL_PAGES if value.strip().lower() == "all" else positive_int(value)
 
 
 UPDATE_EXIT = 10  # tells run.bat to start update.bat
@@ -504,39 +727,40 @@ def draw_menu():
         print(f"   {paint(key, 'gold')}  {label}{note}")
 
     clear()
-    header("search word in, contacts out")
+    header("company in, employees out")
     print(f"  {paint('Proxy', 'dim')}     {proxy_text}")
     print(f"  {paint('Account', 'dim')}   {account}")
     print(f"  {paint('Last', 'dim')}      {paint(last, 'dim')}")
     if behind not in ("", "0"):
-        print(f"  {paint('Update', 'dim')}    {paint('Update available: press 5', 'yellow')}")
+        print(f"  {paint('Update', 'dim')}    {paint('Update available: press 6', 'yellow')}")
     rule()
     section("SIGN IN")
     item("1", "RocketReach account", "opens a browser window")
     section("SCRAPE")
-    item("2", "Search", "by word, saves HTML report + CSV + JSON")
+    item("2", "Company search", "company details + its employees")
+    item("3", "People search", "by word")
     section("DATA & SETTINGS")
-    item("3", "Open results folder")
-    item("4", "Proxy", "set / check / direct / clear")
-    item("5", "Update", "latest version from GitHub")
+    item("4", "Open results folder")
+    item("5", "Proxy", "set / check / direct / clear")
+    item("6", "Update", "latest version from GitHub")
     print()
     item("0", "Exit")
 
 
 def menu():
-    screens = {"1": ["--login"], "2": [], "4": ["--set-proxy"]}
+    screens = {"1": ["--login"], "2": ["--company", ""], "3": [], "5": ["--set-proxy"]}
     while True:
         draw_menu()
         try:
-            choice = input(f"\n  {paint('>', 'gold')} Select [0-5]: ").strip()
+            choice = input(f"\n  {paint('>', 'gold')} Select [0-6]: ").strip()
         except (EOFError, KeyboardInterrupt):
             print()
             return 0
         if choice == "0":
             return 0
-        if choice == "5":
+        if choice == "6":
             return UPDATE_EXIT
-        if choice == "3":
+        if choice == "4":
             OUTPUT_DIR.mkdir(exist_ok=True)
             os.startfile(OUTPUT_DIR)
         elif choice in screens:
@@ -556,12 +780,17 @@ def menu():
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description="Scrape RocketReach search results.")
-    ap.add_argument("keyword", nargs="?", help="search word or phrase")
+    ap.add_argument("keyword", nargs="?", help="search people by word or phrase")
+    ap.add_argument("--company", metavar="NAME",
+                    help="search a company: saves its details and employees")
+    ap.add_argument("--pick", type=positive_int,
+                    help="which company in the results to use (asks if left out)")
     ap.add_argument("--login", action="store_true", help="sign in and save the session")
     ap.add_argument("--menu", action="store_true", help="show the menu")
     ap.add_argument("--set-proxy", action="store_true",
                     help="save a proxy for the browser (kept in proxy.txt)")
-    ap.add_argument("--pages", type=positive_int, default=3, help="max pages (default 3)")
+    ap.add_argument("--pages", type=page_count, metavar="N|all",
+                    help="pages of people (asks if left out)")
     ap.add_argument("--page-size", type=positive_int, default=10,
                     help="results per page (default 10)")
     ap.add_argument("--delay", type=float, default=5,
@@ -578,39 +807,55 @@ def main(argv=None):
         set_proxy()
         return
 
-    keyword = (args.keyword or "").strip()
-    header("sign in to RocketReach" if args.login else "search RocketReach")
-    if not args.login and not keyword:
-        keyword = ask("Search word: ").strip()
-        if not keyword:
-            fail("A search word is required.")
-        answer = ask(f"How many pages? [{args.pages}]: ").strip()
-        if answer.isdigit() and int(answer) > 0:
-            args.pages = int(answer)
+    if args.login:
+        header("sign in to RocketReach")
+    elif args.company is not None:
+        header("company search")
+    else:
+        header("people search")
 
-    error, report = None, None
+    by_company = args.company is not None
+    keyword = ((args.company if by_company else args.keyword) or "").strip()
+    pages = args.pages
+    if not args.login and not keyword:
+        keyword = ask("Company name: " if by_company else "Search word: ").strip()
+        if not keyword:
+            fail("Nothing to search for.")
+        if not by_company and not pages:
+            pages = ask_pages(3)
+
+    error, report, rows = None, None, []
+    delay = max(args.delay, 3)
     with sync_playwright() as pw:
         ctx = open_browser(pw, args.channel)
         try:
             if args.login:
                 do_login(ctx)
             if keyword:
+                page = ctx.pages[0] if ctx.pages else ctx.new_page()
                 slug = re.sub(r"[^\w-]+", "_", keyword).strip("_") or "search"
                 stem = f"{slug}_{time.strftime('%Y%m%d_%H%M%S')}"
-                rows, error = scrape(ctx, keyword, args.pages, args.page_size,
-                                     max(args.delay, 3), stem)
-                if rows:
+                report = OUTPUT_DIR / f"{stem}.html"
+                try:
+                    if by_company:
+                        scrape_company(page, keyword, args.pick, pages, args.page_size,
+                                       delay, stem, rows)
+                    else:
+                        collect_people(page, search_url("person", keyword, args.page_size),
+                                       pages or 3, args.page_size, delay, stem, keyword, rows)
+                except ScrapeStop as e:
+                    error = str(e)
+                if report.exists():
                     remember(last_keyword=keyword, last_count=len(rows),
                              last_time=time.strftime("%d %b %H:%M"))
-                    report = OUTPUT_DIR / f"{stem}.html"
                     print(paint(f"\n  Saved {len(rows)} contacts to {report}", "green"))
                     print(paint("  The CSV (Excel) and JSON files are next to it.", "dim"))
                 elif not error:
-                    print(paint("  No contacts found.", "yellow"))
+                    print(paint("  Nothing found.", "yellow"))
         finally:
             ctx.close()
 
-    if report and sys.stdin.isatty():
+    if report and report.exists() and sys.stdin.isatty():
         if not ask("\nOpen the report now? [Y/n]: ").strip().lower().startswith("n"):
             os.startfile(report)
     if error:

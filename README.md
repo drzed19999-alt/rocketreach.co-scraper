@@ -1,6 +1,7 @@
 # RocketReach scraper
 
-Reads RocketReach search results for a search word and saves them as an HTML report, CSV (Excel) and JSON.
+Finds a company on RocketReach, saves its details, then opens each of its employees.
+It can also search people by word. Results are saved as an HTML report, CSV (Excel) and JSON.
 
 ## Install (Windows)
 
@@ -15,7 +16,12 @@ git clone https://github.com/drzed19999-alt/rocketreach.co-scraper.git
 - **run.bat**: installs what is missing, then shows a menu (search, sign in, results, update).
 - **update.bat**: pulls the latest version. Your login and results are kept.
 
-Command line: `.venv\Scripts\python rocketreach_scraper.py "plumber" --pages 5`
+Command line:
+
+```
+.venv\Scripts\python rocketreach_scraper.py --company "exp realty" --pages all
+.venv\Scripts\python rocketreach_scraper.py "plumber" --pages 5
+```
 
 ## Proxy (optional)
 
