@@ -32,7 +32,8 @@ It is saved in `proxy.txt` on that machine only; git ignores it. Installs do not
 
 - Never shares or uploads `browser_profile/` (your login) or `output/` (results); git ignores both.
 - Unlocks contacts ("Get Contact Info") only for the number you ask for. Each one uses your
-  RocketReach allowance, and it stops when RocketReach greys the button out.
+  RocketReach allowance. When RocketReach greys the button out, it waits (2, 5, 15, then 30 minutes),
+  goes on slower from the same person, and stops unlocking if the button is still grey.
 - Opens every card, so all emails and phones, work history, education and skills are saved.
 - Type `all` to unlock everyone on the pages you chose (at most 10,000, RocketReach's monthly
   fair-use limit).
