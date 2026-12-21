@@ -589,21 +589,25 @@ def read_person(card):
 class Unlocker:
     """Clicks Get Contact Info, at most `limit` times. Every click may cost a credit.
 
-    RocketReach greys the button out when you go too fast. Its advice is to wait
-    and then go on one at a time, so that is what happens: wait, go on slower,
-    and give up if it stays grey after the longest wait.
+    RocketReach greys the button out when you go too fast. Then this tries again
+    once a minute, goes on slower, and prints how long the limit lasted.
     """
 
     BUTTON = '[data-onboarding-id="get-contact-button"] button'
     DONE = '[data-onboarding-id^="main-contact-info-lookup-complete"]'
     BUSY = '[data-onboarding-id^="main-contact-info-lookup-in-progress"]'
-    WAITS = (120, 300, 900, 1800)  # seconds
+    RETRY = 60  # seconds between tries while the button is grey
+    MAX_TRIES = 60
     MAX_FAILS = 3  # in a row
 
     def __init__(self, limit):
         self.left = limit
         self.unlocked = 0
-        self.waits = 0
+        self.tries = 0  # while grey
+        self.grey_since = 0
+        self.burst = 0  # unlocks since the last grey button
+        self.burst_start = time.time()
+        self.refusal = None
         self.fails = 0
         self.pause = 3  # seconds between unlocks
 
@@ -612,6 +616,7 @@ class Unlocker:
         button = card.locator(self.BUTTON).locator("visible=true").first
         if self.left < 1 or not button.count():  # no button: already unlocked
             return ""
+        self.refusal = None
         if button.is_disabled():
             return "limited"
         try:
@@ -625,7 +630,13 @@ class Unlocker:
                 page.wait_for_timeout(500)
                 self.left -= 1
                 self.unlocked += 1
-                self.waits = self.fails = 0
+                if self.tries:
+                    print(paint("        Blue again after "
+                                f"{minutes(time.time() - self.grey_since)}.", "green"))
+                if self.tries or not self.burst:
+                    self.burst, self.burst_start = 0, started
+                self.burst += 1
+                self.tries = self.fails = 0
                 return "unlocked"
             if not card.locator(self.BUSY).count():
                 if button.count() and button.is_disabled():
@@ -644,29 +655,64 @@ class Unlocker:
                         "Check the browser window.", "yellow"))
         return "failed"
 
+    def note(self, response):
+        """Remember RocketReach's refusal of a click; it may say what the limit is."""
+        host = urlparse(response.url).hostname or ""
+        refused = response.status == 429 or (
+            response.status >= 400 and response.request.method == "POST")
+        if refused and (host == "rocketreach.co" or host.endswith(".rocketreach.co")):
+            self.refusal = response
+
+    def refusal_text(self):
+        """What RocketReach answered, and the seconds it asked to wait (0 = not said)."""
+        if not self.refusal:
+            return "", 0
+        retry_after = self.refusal.headers.get("retry-after", "")
+        try:
+            body = " ".join(self.refusal.text().split())[:200]
+        except PlaywrightError:
+            body = ""
+        said = f"HTTP {self.refusal.status}"
+        if retry_after:
+            said += f", wait {retry_after}s"
+        return f"{said}  {body}".strip(), int(retry_after) if retry_after.isdigit() else 0
+
     def wait(self, page):
-        """Wait out a grey button. False if it already stayed grey after every wait."""
-        if self.waits >= len(self.WAITS):
+        """Wait before trying a grey button again. False once it is time to give up."""
+        said, asked = self.refusal_text()
+        if not self.tries:
+            self.grey_since = time.time()
+            self.pause = min(self.pause * 2, 30)
+            print(paint(f"        Get Contact Info went grey after {self.burst} unlocks in "
+                        f"{minutes(time.time() - self.burst_start)}.", "yellow"))
+            print(paint("        RocketReach says: " + said if said else
+                        "        It was grey before the click, with no reason given.", "yellow"))
+        elif self.tries % 5 == 0:
+            print(paint(f"        Still grey after {minutes(time.time() - self.grey_since)}.",
+                        "dim"))
+        if self.tries >= self.MAX_TRIES:
             self.left = 0
-            print(paint("        The button is still grey after waiting, so unlocking stopped. "
-                        "Your monthly\n        allowance may be used up. Try again later.",
-                        "yellow"))
+            print(paint("        Unlocking stopped. Your allowance may be used up. "
+                        "Try again later.", "yellow"))
             return False
-        seconds = self.WAITS[self.waits]
-        self.waits += 1
-        self.pause = min(self.pause * 2, 30)
-        until = time.strftime("%H:%M", time.localtime(time.time() + seconds))
-        print(paint(f"        Get Contact Info is grey: going too fast. Waiting until {until}, "
-                    "then\n        going on slower. (Ctrl+C stops; everything so far is saved.)",
-                    "yellow"))
+        seconds = min(max(self.RETRY, asked), 3600)  # never sooner than it asks for
+        if not self.tries:
+            print(paint(f"        Trying again every {minutes(seconds)}. "
+                        "(Ctrl+C stops; everything so far is saved.)", "dim"))
+        self.tries += 1
         page.wait_for_timeout(seconds * 1000)
         return True
+
+
+def minutes(seconds):
+    return f"{int(seconds)}s" if seconds < 60 else f"{seconds / 60:.0f} min"
 
 
 def collect_people(page, url, pages, page_size, delay, stem, keyword, rows, company=None,
                    unlock=0):
     """Add everyone in a people search to rows. Saves after every page."""
     seen, unlocker = set(), Unlocker(unlock)
+    page.on("response", unlocker.note)
     for page_no in range(1, pages + 1):
         page_url = at_page(url, page_no, page_size)
         if not open_results(page, page_url, stem):
