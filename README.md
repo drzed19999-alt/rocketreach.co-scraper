@@ -33,5 +33,7 @@ It is saved in `proxy.txt` on that machine only; git ignores it. Installs do not
 - Never shares or uploads `browser_profile/` (your login) or `output/` (results); git ignores both.
 - Unlocks contacts ("Get Contact Info") only for the number you ask for. Each one uses your
   RocketReach allowance, and it stops when RocketReach greys the button out.
-- `--open-cards` also saves work history, education and skills.
+- Opens every card, so all emails and phones, work history, education and skills are saved.
+- Type `all` to unlock everyone on the pages you chose (at most 10,000, RocketReach's monthly
+  fair-use limit).
 - RocketReach's terms prohibit scraping without their written consent. Use at your own risk.

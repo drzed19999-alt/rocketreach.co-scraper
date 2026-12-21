@@ -578,12 +578,16 @@ def wait_inside(card, selector, seconds):
         return False
 
 
-def read_person(card, open_card=False):
-    """Read a card. open_card also clicks View More for work history and so on."""
+# Work history and so on, or the "Other Emails" / "Other Phones" lists.
+OPENED = 'ul.self-stretch, [data-onboarding-id^="other-"]'
+
+
+def read_person(card):
+    """Read a card, open it with View More, and read it again."""
     row = card.evaluate(EXTRACT_JS)
     if not row["name"]:
         return None
-    if open_card and click_text(card, "View More") and wait_inside(card, "ul.self-stretch", 5):
+    if click_text(card, "View More") and wait_inside(card, OPENED, 5):
         opened = card.evaluate(EXTRACT_JS)
         for key, value in opened.items():
             if key in LIST_FIELDS:  # opening a card hides some contact chips
@@ -613,8 +617,8 @@ class Unlocker:
         button = card.locator(self.BUTTON).locator("visible=true").first
         if self.left < 1 or not button.count():  # no button: already unlocked
             return False
-        greyed_out = ("RocketReach greyed out Get Contact Info. You are out of "
-                      "credits,\n        or went too fast: wait before trying again.")
+        greyed_out = ("RocketReach greyed out Get Contact Info: a temporary limit for "
+                      "going\n        too fast, or your allowance is used up. Try again later.")
         if button.is_disabled():
             self.stop(greyed_out)
             return False
@@ -644,7 +648,7 @@ class Unlocker:
 
 
 def collect_people(page, url, pages, page_size, delay, stem, keyword, rows, company=None,
-                   unlock=0, open_cards=False):
+                   unlock=0):
     """Add everyone in a people search to rows. Saves after every page."""
     seen, unlocker = set(), Unlocker(unlock)
     for page_no in range(1, pages + 1):
@@ -661,7 +665,7 @@ def collect_people(page, url, pages, page_size, delay, stem, keyword, rows, comp
             if person_id in seen:
                 continue
             just_unlocked = unlocker.unlock(page, card)
-            row = read_person(card, open_cards)
+            row = read_person(card)
             if not row:
                 continue
             seen.add(person_id)
@@ -739,16 +743,27 @@ def ask_pages(default):
         fail("Pages must be a number or the word all.")
 
 
+UNLOCK_ALL = 10_000  # RocketReach's fair-use limit for a month
+
+
+def unlock_count(value):
+    value = value.strip().lower()
+    if value != "all" and not value.isdigit():
+        raise ValueError(value)
+    return UNLOCK_ALL if value == "all" else int(value)
+
+
 def ask_unlock():
-    answer = ask("Unlock how many contacts? Each one uses your RocketReach "
+    answer = ask("Unlock how many contacts (or all)? Each one uses your RocketReach "
                  "allowance [0]: ").strip()
-    if answer and not answer.isdigit():
-        fail("Give the number of contacts to unlock, or 0.")
-    return int(answer or 0)
+    try:
+        return unlock_count(answer or "0")
+    except ValueError:
+        fail("Give the number of contacts to unlock, 0, or the word all.")
 
 
 def scrape_company(page, name, pick, pages, page_size, delay, stem, rows,
-                   unlock=None, open_cards=False):
+                   unlock=None):
     """Save a company, then its employees. pages=None asks once its size is known."""
     if not open_results(page, search_url("company", name, 10), stem):
         return
@@ -762,7 +777,7 @@ def scrape_company(page, name, pick, pages, page_size, delay, stem, rows,
     unlock = ask_unlock() if unlock is None else unlock
     url = employees_search(page, card, company)
     collect_people(page, url, pages, page_size, delay, stem, company["name"], rows, company,
-                   unlock, open_cards)
+                   unlock)
 
 
 def positive_int(value):
@@ -875,10 +890,8 @@ def main(argv=None):
                     help="save a proxy for the browser (kept in proxy.txt)")
     ap.add_argument("--pages", type=page_count, metavar="N|all",
                     help="pages of people (asks if left out)")
-    ap.add_argument("--unlock", type=int, metavar="N",
-                    help="unlock up to N contacts; uses your allowance (asks if left out)")
-    ap.add_argument("--open-cards", action="store_true",
-                    help="also open each person for work history, education and skills")
+    ap.add_argument("--unlock", type=unlock_count, metavar="N",
+                    help="unlock up to N contacts, or all; uses your allowance (asks if left out)")
     ap.add_argument("--page-size", type=positive_int, default=10,
                     help="results per page (default 10)")
     ap.add_argument("--delay", type=float, default=5,
@@ -929,11 +942,11 @@ def main(argv=None):
                 try:
                     if by_company:
                         scrape_company(page, keyword, args.pick, pages, args.page_size,
-                                       delay, stem, rows, unlock, args.open_cards)
+                                       delay, stem, rows, unlock)
                     else:
                         collect_people(page, search_url("person", keyword, args.page_size),
                                        pages or 3, args.page_size, delay, stem, keyword, rows,
-                                       None, unlock or 0, args.open_cards)
+                                       None, unlock or 0)
                 except ScrapeStop as e:
                     error = str(e)
                 if report.exists():
