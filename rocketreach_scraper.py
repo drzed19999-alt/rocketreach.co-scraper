@@ -589,15 +589,18 @@ def read_person(card):
 class Unlocker:
     """Clicks Get Contact Info, at most `limit` times. Every click may cost a credit.
 
-    RocketReach greys the button out when you go too fast. Then this tries again
-    once a minute, goes on slower, and prints how long the limit lasted.
+    RocketReach greys the button out when you go too fast: seen after 12 quick
+    unlocks, and for much longer after about 20 in a row. So only the first few are
+    quick, the rest are spread out, and a grey button is left alone for a while.
     """
 
     BUTTON = '[data-onboarding-id="get-contact-button"] button'
     DONE = '[data-onboarding-id^="main-contact-info-lookup-complete"]'
     BUSY = '[data-onboarding-id^="main-contact-info-lookup-in-progress"]'
-    RETRY = 60  # seconds between tries while the button is grey
-    MAX_TRIES = 60
+    QUICK = 10  # unlocks before slowing down
+    PAUSE = 180  # seconds between unlocks after that
+    WAITS = (600, 1800, 3600)  # seconds to leave a grey button alone; the last repeats
+    MAX_TRIES = 12  # about 10 hours
     MAX_FAILS = 3  # in a row
 
     def __init__(self, limit):
@@ -609,7 +612,8 @@ class Unlocker:
         self.burst_start = time.time()
         self.refusal = None
         self.fails = 0
-        self.pause = 3  # seconds between unlocks
+        self.next_at = 0  # not before this time
+        self.stopped = False  # gave up, as opposed to reaching the limit
 
     def unlock(self, page, card):
         """Returns "unlocked", "limited" (button is grey), "failed" or "" (nothing to do)."""
@@ -619,6 +623,11 @@ class Unlocker:
         self.refusal = None
         if button.is_disabled():
             return "limited"
+        gap = self.next_at - time.time()
+        if gap > 0:
+            if gap > 30:
+                print(paint(f"        Next unlock at {clock(gap)}...", "dim"))
+            page.wait_for_timeout(gap * 1000)
         try:
             button.click(timeout=5000)
         except PlaywrightTimeout:
@@ -637,6 +646,8 @@ class Unlocker:
                     self.burst, self.burst_start = 0, started
                 self.burst += 1
                 self.tries = self.fails = 0
+                pause = 3 if self.unlocked < self.QUICK else self.PAUSE
+                self.next_at = time.time() + pause * random.uniform(0.7, 1.4)
                 return "unlocked"
             if not card.locator(self.BUSY).count():
                 if button.count() and button.is_disabled():
@@ -646,13 +657,16 @@ class Unlocker:
         self.left -= 1  # no answer: count it, it may have been charged
         return self.failed()
 
+    def stop(self, why):
+        self.left = 0
+        self.stopped = True
+        print(paint(f"        Unlocking stopped: {why}", "yellow"))
+
     def failed(self):
         self.fails += 1
         print(paint("        RocketReach did not unlock this contact, skipping it.", "yellow"))
         if self.fails >= self.MAX_FAILS:
-            self.left = 0
-            print(paint(f"        {self.fails} in a row, so unlocking stopped. "
-                        "Check the browser window.", "yellow"))
+            self.stop(f"{self.fails} failed in a row. Check the browser window.")
         return "failed"
 
     def note(self, response):
@@ -682,26 +696,24 @@ class Unlocker:
         said, asked = self.refusal_text()
         if not self.tries:
             self.grey_since = time.time()
-            self.pause = min(self.pause * 2, 30)
             print(paint(f"        Get Contact Info went grey after {self.burst} unlocks in "
                         f"{minutes(time.time() - self.burst_start)}.", "yellow"))
             print(paint("        RocketReach says: " + said if said else
                         "        It was grey before the click, with no reason given.", "yellow"))
-        elif self.tries % 5 == 0:
-            print(paint(f"        Still grey after {minutes(time.time() - self.grey_since)}.",
-                        "dim"))
         if self.tries >= self.MAX_TRIES:
-            self.left = 0
-            print(paint("        Unlocking stopped. Your allowance may be used up. "
-                        "Try again later.", "yellow"))
+            self.stop(f"still grey after {minutes(time.time() - self.grey_since)}.")
             return False
-        seconds = min(max(self.RETRY, asked), 3600)  # never sooner than it asks for
-        if not self.tries:
-            print(paint(f"        Trying again every {minutes(seconds)}. "
-                        "(Ctrl+C stops; everything so far is saved.)", "dim"))
+        seconds = self.WAITS[min(self.tries, len(self.WAITS) - 1)]
+        seconds = max(seconds, asked)  # never sooner than it asks for
+        print(paint(f"        Leaving it alone until {clock(seconds)}. "
+                    "(Ctrl+C stops; everything so far is saved.)", "dim"))
         self.tries += 1
         page.wait_for_timeout(seconds * 1000)
         return True
+
+
+def clock(seconds):
+    return time.strftime("%H:%M", time.localtime(time.time() + seconds))
 
 
 def minutes(seconds):
@@ -731,9 +743,11 @@ def collect_people(page, url, pages, page_size, delay, stem, keyword, rows, comp
             while result == "limited":
                 save(rows, stem, company)
                 if not unlocker.wait(page):
-                    break
+                    break  # result stays "limited"
                 open_results(page, page_url, stem)  # a grey button stays grey until a reload
                 result = unlocker.unlock(page, card)
+            if result == "limited":
+                break
             row = read_person(card) if card.count() else None
             if not row:
                 continue
@@ -743,7 +757,13 @@ def collect_people(page, url, pages, page_size, delay, stem, keyword, rows, comp
             print_contact(len(rows), row)
             if result == "unlocked":
                 save(rows, stem, company)  # it was paid for: never lose it
-                page.wait_for_timeout(unlocker.pause * random.uniform(0.7, 1.4) * 1000)
+            if unlocker.stopped:
+                break
+        if unlocker.stopped:  # contacts were asked for, so do not go on without them
+            save(rows, stem, company)
+            print(paint("  Run it again later to go on. People you already unlocked are "
+                        "free.", "yellow"))
+            break
         if len(rows) == before:
             print(paint("  Nothing new, stopping (end of results or your plan's "
                         "page limit).", "yellow"))
