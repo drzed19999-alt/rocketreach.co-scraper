@@ -3,3 +3,4 @@ browser_profile/
 output/
 proxy.txt
 __pycache__/
+status.json

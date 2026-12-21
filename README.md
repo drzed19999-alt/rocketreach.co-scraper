@@ -19,7 +19,7 @@ Command line: `.venv\Scripts\python rocketreach_scraper.py "plumber" --pages 5`
 
 ## Proxy (optional)
 
-Choose **Set proxy** in the menu and paste `USER:PASSWORD:HOST:PORT` (or `HOST:PORT`).
+Choose **Proxy** in the menu and paste `USER:PASSWORD:HOST:PORT` (or `HOST:PORT`).
 It is saved in `proxy.txt` on that machine only; git ignores it. Installs do not use it.
 
 ## Notes

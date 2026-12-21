@@ -13,14 +13,31 @@ copy /y "%~f0" "%TMPBAT%" >nul
 "%TMPBAT%" --go "%~dp0."
 
 :go
-title RocketReach Scraper - Update
+title OUTLAWS - RocketReach Update
 cd /d "%~2"
+rem Colour codes. The for line is the usual way to get an ESC character.
+if not defined ESC for /f %%a in ('echo prompt $E^| cmd /d') do set "ESC=%%a"
+set "RED=%ESC%[91m"
+set "GREEN=%ESC%[92m"
+set "YELLOW=%ESC%[93m"
+set "GOLD=%ESC%[38;2;242;183;5m"
+set "BOLD=%ESC%[1;97m"
+set "DIM=%ESC%[2m"
+set "OFF=%ESC%[0m"
+rem ESC(0 switches to line-drawing characters, where q is a horizontal line.
+set "RULE=%GOLD%%ESC%(0qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq%ESC%(B%OFF%"
+cls
+echo %RULE%
+echo   %GOLD%$%OFF%  %BOLD%OUTLAWS%OFF%   %DIM%- RocketReach%OFF%
+echo   %DIM%update from GitHub%OFF%
+echo %RULE%
+echo.
 set "RC=1"
 set "REPO=https://github.com/drzed19999-alt/rocketreach.co-scraper.git"
 
 where git >nul 2>&1
 if not errorlevel 1 goto havegit
-echo Git was not found. Install it from https://git-scm.com/download/win
+echo %RED%Git was not found.%OFF% Install it from https://git-scm.com/download/win
 echo then run update.bat again.
 goto end
 
@@ -47,7 +64,7 @@ if not defined DIRTY if "%BEHIND%"=="0" goto current
 if not defined DIRTY goto merge
 
 echo.
-echo These program files differ from the GitHub version:
+echo %YELLOW%These program files differ from the GitHub version:%OFF%
 git status --short --untracked-files=no
 echo.
 choice /c YN /m "Set your changes aside (kept in git stash) and update"
@@ -60,33 +77,33 @@ echo Your changes are kept. To bring them back: git stash pop
 :merge
 if "%BEHIND%"=="0" goto deps
 echo.
-echo What's new:
+echo %BOLD%What's new:%OFF%
 git log --format="  - %%s" HEAD..origin/main
 git merge -q --ff-only origin/main
 if errorlevel 1 goto diverged
 goto deps
 
 :current
-echo Already up to date.
+echo %GREEN%Already up to date.%OFF%
 
 :deps
 call "%CD%\setup.bat"
 if errorlevel 1 goto end
 echo.
-echo Done. Start the scraper with run.bat
+echo %GREEN%Done.%OFF% Start the scraper with run.bat
 set "RC=0"
 goto end
 
 :nofetch
-echo Could not reach GitHub. Check the internet connection and try again.
+echo %RED%Could not reach GitHub.%OFF% Check the internet connection and try again.
 goto end
 
 :cancelled
-echo Update cancelled, nothing was changed.
+echo %YELLOW%Update cancelled, nothing was changed.%OFF%
 goto end
 
 :diverged
-echo This folder has its own commits, so it cannot update automatically.
+echo %RED%This folder has its own commits, so it cannot update automatically.%OFF%
 echo Nothing was changed.
 
 :end
