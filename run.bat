@@ -24,10 +24,12 @@ echo   1. Search
 echo   2. Sign in to RocketReach
 echo   3. Open results folder
 echo   4. Update from GitHub
-echo   5. Exit
+echo   5. Set proxy
+echo   6. Exit
 echo.
-choice /c 12345 /n /m "Choose 1-5: "
-if errorlevel 5 exit /b 0
+choice /c 123456 /n /m "Choose 1-6: "
+if errorlevel 6 exit /b 0
+if errorlevel 5 goto proxy
 if errorlevel 4 goto update
 if errorlevel 3 goto results
 if errorlevel 2 goto login
@@ -40,6 +42,10 @@ goto menu
 
 :login
 ".venv\Scripts\python.exe" rocketreach_scraper.py --login
+goto menu
+
+:proxy
+".venv\Scripts\python.exe" rocketreach_scraper.py --set-proxy
 goto menu
 
 :results

@@ -17,6 +17,11 @@ git clone https://github.com/drzed19999-alt/rocketreach.co-scraper.git
 
 Command line: `.venv\Scripts\python rocketreach_scraper.py "plumber" --pages 5`
 
+## Proxy (optional)
+
+Choose **Set proxy** in the menu and paste `USER:PASSWORD:HOST:PORT` (or `HOST:PORT`).
+It is saved in `proxy.txt` on that machine only; git ignores it. Installs do not use it.
+
 ## Notes
 
 - Never shares or uploads `browser_profile/` (your login) or `output/` (results); git ignores both.

@@ -1,4 +1,5 @@
 .venv/
 browser_profile/
 output/
+proxy.txt
 __pycache__/

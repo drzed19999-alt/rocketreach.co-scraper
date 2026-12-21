@@ -20,6 +20,7 @@ import time
 from pathlib import Path
 from urllib.parse import urlencode
 
+from playwright.sync_api import Error as PlaywrightError
 from playwright.sync_api import TimeoutError as PlaywrightTimeout
 from playwright.sync_api import sync_playwright
 
@@ -27,6 +28,7 @@ BASE = "https://rocketreach.co"
 HERE = Path(__file__).resolve().parent
 PROFILE_DIR = HERE / "browser_profile"  # holds your login session: keep private
 OUTPUT_DIR = HERE / "output"
+PROXY_FILE = HERE / "proxy.txt"  # holds a password: keep private
 
 FIELDS = [
     "id", "name", "title", "past_title", "company", "location",
@@ -119,11 +121,43 @@ def page_state(page, timeout=45):
         return "timeout"
 
 
+def parse_proxy(line):
+    """USER:PASSWORD:HOST:PORT or HOST:PORT, with an optional http:// prefix."""
+    scheme, _, rest = line.strip().rpartition("://")
+    parts = rest.split(":")
+    # Never put the text itself in the error: it may contain a password.
+    if len(parts) not in (2, 4) or not all(parts) or not parts[-1].isdigit():
+        raise ValueError("Proxy must look like USER:PASSWORD:HOST:PORT or HOST:PORT.")
+    proxy = {"server": f"{scheme or 'http'}://{parts[-2]}:{parts[-1]}"}
+    if len(parts) == 4:
+        proxy.update(username=parts[0], password=parts[1])
+    return proxy
+
+
+def load_proxy():
+    if not PROXY_FILE.exists():
+        return None
+    line = PROXY_FILE.read_text(encoding="utf-8-sig").strip()
+    return parse_proxy(line) if line else None
+
+
+def set_proxy():
+    line = ask("Paste USER:PASSWORD:HOST:PORT (or press Enter to remove the proxy): ").strip()
+    if not line:
+        PROXY_FILE.unlink(missing_ok=True)
+        print("No proxy saved. The browser will use the Windows settings.")
+        return
+    server = parse_proxy(line)["server"]
+    PROXY_FILE.write_text(line, encoding="utf-8")
+    print(f"Saved. The browser will use {server}")
+
+
 def open_browser(pw, channel):
     PROFILE_DIR.mkdir(exist_ok=True)
     return pw.chromium.launch_persistent_context(
         str(PROFILE_DIR),
         channel=channel,
+        proxy=load_proxy(),
         headless=False,
         viewport={"width": 1440, "height": 900},
     )
@@ -220,6 +254,8 @@ def main():
     ap = argparse.ArgumentParser(description="Scrape RocketReach search results.")
     ap.add_argument("keyword", nargs="?", help="search word or phrase")
     ap.add_argument("--login", action="store_true", help="sign in and save the session")
+    ap.add_argument("--set-proxy", action="store_true",
+                    help="save a proxy for the browser (kept in proxy.txt)")
     ap.add_argument("--pages", type=positive_int, default=3, help="max pages (default 3)")
     ap.add_argument("--page-size", type=positive_int, default=10,
                     help="results per page (default 10)")
@@ -228,6 +264,10 @@ def main():
     ap.add_argument("--channel", choices=["chrome", "msedge"],
                     help="use installed Chrome/Edge instead of Playwright's Chromium")
     args = ap.parse_args()
+
+    if args.set_proxy:
+        set_proxy()
+        return
 
     keyword = (args.keyword or "").strip()
     if not args.login and not keyword:
@@ -261,4 +301,13 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except ValueError as e:
+        sys.exit(f"ERROR: {e}")
+    except PlaywrightError as e:
+        reason = re.search(r"net::(ERR_\w+)", str(e))
+        if not reason:
+            raise
+        sys.exit(f"ERROR: The browser could not connect ({reason[1]}). "
+                 "Check the internet connection and the proxy.")

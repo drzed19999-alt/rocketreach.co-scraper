@@ -3,6 +3,9 @@ rem Prepares Python, packages and browser. Called by run.bat and update.bat.
 rem Does nothing when everything is already installed.
 setlocal
 cd /d "%~dp0"
+rem Install directly, not through the Windows proxy: pip cannot sign in to it.
+rem To force a proxy for installs, set HTTPS_PROXY before running this.
+if not defined HTTPS_PROXY set "NO_PROXY=*"
 set "VPY=.venv\Scripts\python.exe"
 
 if not exist "%VPY%" goto findpython
