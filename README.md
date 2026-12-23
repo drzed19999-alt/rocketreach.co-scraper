@@ -32,11 +32,10 @@ It is saved in `proxy.txt` on that machine only; git ignores it. Installs do not
 
 - Never shares or uploads `browser_profile/` (your login) or `output/` (results); git ignores both.
 - Unlocks contacts ("Get Contact Info") only for the number you ask for. Each one uses your
-  RocketReach allowance. When RocketReach greys the button out, it leaves it alone for 10,
-  30, then 60 minutes at a time and goes on with the same person. If that never helps, the run
-  stops: it does not go on collecting locked people. The first 10 unlocks are quick, then about
-  one every 3 minutes.
+  RocketReach allowance. When RocketReach greys the button out, it leaves it alone for 1
+  minute, then longer each time (up to an hour), and goes on slower with the same person. If that
+  never helps, the run stops: it does not go on collecting locked people.
+- Skips people revealed in earlier runs: they are copied from the files in `output/`, so keep those.
 - Opens every card, so all emails and phones, work history, education and skills are saved.
-- Type `all` to unlock everyone on the pages you chose (at most 10,000, RocketReach's monthly
-  fair-use limit).
+- Type `all` to unlock everyone on the pages you chose (50 people each).
 - RocketReach's terms prohibit scraping without their written consent. Use at your own risk.

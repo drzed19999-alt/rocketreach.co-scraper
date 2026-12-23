@@ -553,7 +553,7 @@ def click_text(card, label):
     if not button.count():
         return False
     try:
-        button.click(timeout=3000)
+        button.click(timeout=1000)
     except PlaywrightTimeout:
         button.dispatch_event("click")  # something, like a banner, covers it
     return True
@@ -576,7 +576,9 @@ def read_person(card):
     row = card.evaluate(EXTRACT_JS)
     if not row["name"]:
         return None
-    if click_text(card, "View More") and wait_inside(card, OPENED, 5):
+    has_more = click_text(card, "View More")
+    row["complete"] = not has_more or wait_inside(card, OPENED, 5)
+    if has_more and row["complete"]:
         opened = card.evaluate(EXTRACT_JS)
         for key, value in opened.items():
             if key in LIST_FIELDS:  # opening a card hides some contact chips
@@ -589,18 +591,15 @@ def read_person(card):
 class Unlocker:
     """Clicks Get Contact Info, at most `limit` times. Every click may cost a credit.
 
-    RocketReach greys the button out when you go too fast: seen after 12 quick
-    unlocks, and for much longer after about 20 in a row. So only the first few are
-    quick, the rest are spread out, and a grey button is left alone for a while.
+    It goes at full speed until RocketReach greys the button out. Then it leaves the
+    button alone, longer each time, and goes on slower than before.
     """
 
     BUTTON = '[data-onboarding-id="get-contact-button"] button'
     DONE = '[data-onboarding-id^="main-contact-info-lookup-complete"]'
     BUSY = '[data-onboarding-id^="main-contact-info-lookup-in-progress"]'
-    QUICK = 10  # unlocks before slowing down
-    PAUSE = 180  # seconds between unlocks after that
-    WAITS = (600, 1800, 3600)  # seconds to leave a grey button alone; the last repeats
-    MAX_TRIES = 12  # about 10 hours
+    WAITS = (60, 120, 300, 600, 1800, 3600)  # seconds; the last one repeats
+    MAX_TRIES = 12  # about 8 hours
     MAX_FAILS = 3  # in a row
 
     def __init__(self, limit):
@@ -612,6 +611,7 @@ class Unlocker:
         self.burst_start = time.time()
         self.refusal = None
         self.fails = 0
+        self.pause = 0.7  # seconds between unlocks
         self.next_at = 0  # not before this time
         self.stopped = False  # gave up, as opposed to reaching the limit
 
@@ -634,9 +634,9 @@ class Unlocker:
             return "limited" if button.count() and button.is_disabled() else self.failed()
         started = time.time()
         while time.time() - started < 60:
-            page.wait_for_timeout(500)
+            page.wait_for_timeout(150)
             if card.locator(self.DONE).count():
-                page.wait_for_timeout(500)
+                page.wait_for_timeout(200)
                 self.left -= 1
                 self.unlocked += 1
                 if self.tries:
@@ -646,8 +646,7 @@ class Unlocker:
                     self.burst, self.burst_start = 0, started
                 self.burst += 1
                 self.tries = self.fails = 0
-                pause = 3 if self.unlocked < self.QUICK else self.PAUSE
-                self.next_at = time.time() + pause * random.uniform(0.7, 1.4)
+                self.next_at = time.time() + self.pause * random.uniform(0.7, 1.4)
                 return "unlocked"
             if not card.locator(self.BUSY).count():
                 if button.count() and button.is_disabled():
@@ -696,6 +695,7 @@ class Unlocker:
         said, asked = self.refusal_text()
         if not self.tries:
             self.grey_since = time.time()
+            self.pause = min(max(self.pause * 2, 10), 180)
             print(paint(f"        Get Contact Info went grey after {self.burst} unlocks in "
                         f"{minutes(time.time() - self.burst_start)}.", "yellow"))
             print(paint("        RocketReach says: " + said if said else
@@ -720,10 +720,28 @@ def minutes(seconds):
     return f"{int(seconds)}s" if seconds < 60 else f"{seconds / 60:.0f} min"
 
 
+def load_revealed():
+    """Everyone saved with contact info and full details in earlier runs, by id."""
+    people = {}
+    for path in sorted(OUTPUT_DIR.glob("*.json"), key=lambda p: p.stat().st_mtime):
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            rows = data["employees"] if isinstance(data, dict) else data
+            for row in rows:
+                # Older files have no "complete" mark, so look for the opened details.
+                complete = row.get("complete", bool(
+                    row["jobs"] or row["education"] or row["skills"]))
+                if complete and (row["emails"] or row["phones"]):
+                    people[row["id"]] = {**{k: row[k] for k in FIELDS}, "complete": True}
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            continue  # not one of our files, or an older format
+    return people
+
+
 def collect_people(page, url, pages, page_size, delay, stem, keyword, rows, company=None,
                    unlock=0):
     """Add everyone in a people search to rows. Saves after every page."""
-    seen, unlocker = set(), Unlocker(unlock)
+    seen, unlocker, revealed = set(), Unlocker(unlock), load_revealed()
     page.on("response", unlocker.note)
     for page_no in range(1, pages + 1):
         page_url = at_page(url, page_no, page_size)
@@ -732,11 +750,16 @@ def collect_people(page, url, pages, page_size, delay, stem, keyword, rows, comp
             break
         total = "" if pages >= ALL_PAGES else f" of {pages}"
         print(paint(f"\n  Page {page_no}{total}", "gold"))
-        before = len(rows)
+        before, copied, started = len(rows), 0, time.time()
         ids = page.locator("[data-profile-card-id]").evaluate_all(
             "cards => cards.map(c => c.getAttribute('data-profile-card-id'))")
         for person_id in ids:
             if person_id in seen:
+                continue
+            if person_id in revealed:
+                seen.add(person_id)
+                rows.append({**revealed[person_id], "keyword": keyword, "page": page_no})
+                copied += 1
                 continue
             card = page.locator(f'[data-profile-card-id="{person_id}"]').first
             result = unlocker.unlock(page, card)
@@ -769,9 +792,15 @@ def collect_people(page, url, pages, page_size, delay, stem, keyword, rows, comp
                         "page limit).", "yellow"))
             break
         save(rows, stem, company)
-        print(paint(f"  {len(rows) - before} contacts saved (total {len(rows)})", "dim"))
+        read = len(rows) - before - copied
+        if copied:
+            print(paint(f"  {copied} skipped: revealed before, copied from your earlier files",
+                        "dim"))
+        speed = f", {read / (time.time() - started) * 60:.0f} per minute" if read else ""
+        print(paint(f"  {read} new contacts{speed} (total {len(rows)})", "dim"))
         if page_no < pages:
-            page.wait_for_timeout((delay + random.uniform(0, delay / 2)) * 1000)
+            gap = delay if read else 1
+            page.wait_for_timeout((gap + random.uniform(0, gap / 2)) * 1000)
     if unlock:
         print(paint(f"\n  {unlocker.unlocked} contacts unlocked in this run.", "dim"))
 
@@ -820,15 +849,15 @@ def employees_search(page, card, company):
     raise ScrapeStop("Could not open this company's employees.")
 
 
-def ask_pages(default):
-    answer = ask(f"How many pages (10 per page, or all)? [{default}]: ").strip()
+def ask_pages(default, page_size):
+    answer = ask(f"How many pages ({page_size} people each, or all)? [{default}]: ").strip()
     try:
         return page_count(answer) if answer else default
     except (ValueError, argparse.ArgumentTypeError):
         fail("Pages must be a number or the word all.")
 
 
-UNLOCK_ALL = 10_000  # RocketReach's fair-use limit for a month
+UNLOCK_ALL = 10**9  # everyone on the chosen pages
 
 
 def unlock_count(value):
@@ -858,7 +887,7 @@ def scrape_company(page, name, pick, pages, page_size, delay, stem, rows,
     print_company(company)
     save(rows, stem, company)
     print(paint("  Company saved.", "green"))
-    pages = pages or ask_pages(5)
+    pages = pages or ask_pages(5, page_size)
     unlock = ask_unlock() if unlock is None else unlock
     url = employees_search(page, card, company)
     collect_people(page, url, pages, page_size, delay, stem, company["name"], rows, company,
@@ -977,10 +1006,10 @@ def main(argv=None):
                     help="pages of people (asks if left out)")
     ap.add_argument("--unlock", type=unlock_count, metavar="N",
                     help="unlock up to N contacts, or all; uses your allowance (asks if left out)")
-    ap.add_argument("--page-size", type=positive_int, default=10,
-                    help="results per page (default 10)")
-    ap.add_argument("--delay", type=float, default=5,
-                    help="seconds between pages, minimum 3 (default 5)")
+    ap.add_argument("--page-size", type=int, choices=(10, 25, 50), default=50,
+                    help="people per page (default 50)")
+    ap.add_argument("--delay", type=float, default=3,
+                    help="seconds between pages, minimum 3 (default 3)")
     ap.add_argument("--channel", choices=["chrome", "msedge"],
                     help="use installed Chrome/Edge instead of Playwright's Chromium")
     args = ap.parse_args(argv)
@@ -1008,7 +1037,7 @@ def main(argv=None):
         if not keyword:
             fail("Nothing to search for.")
         if not by_company and not pages:
-            pages = ask_pages(3)
+            pages = ask_pages(3, args.page_size)
         if not by_company and unlock is None:
             unlock = ask_unlock()
 
